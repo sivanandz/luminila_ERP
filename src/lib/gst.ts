@@ -300,13 +300,15 @@ function roundToTwo(num: number): number {
     return Math.round((num + Number.EPSILON) * 100) / 100;
 }
 
+const INR_FORMATTER = new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+});
+
 export function formatINR(amount: number): string {
-    return new Intl.NumberFormat('en-IN', {
-        style: 'currency',
-        currency: 'INR',
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-    }).format(amount);
+    return INR_FORMATTER.format(amount);
 }
 
 export function formatQuantity(qty: number): string {
