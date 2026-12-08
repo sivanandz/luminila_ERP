@@ -71,6 +71,10 @@ import {
     updateCustomerJewelryProfile,
 } from "@/lib/customers";
 import { formatINR } from "@/lib/gst";
+import { getCustomerFinancialLedger, type PartyLedgerSummary } from "@/lib/party-ledger";
+import { getStoreSettings, type StoreSettings } from "@/lib/invoice";
+import { PartyFinancialLedgerPanel } from "@/components/common/PartyFinancialLedgerPanel";
+import { ReceiptText } from "lucide-react";
 
 const typeConfig: Record<CustomerType, { label: string; color: string }> = {
     retail: { label: "Retail", color: "bg-blue-500/20 text-blue-400" },
@@ -87,7 +91,7 @@ interface CustomerOrderHistoryItem {
     date: string;
 }
 
-type CustomerTab = "orders" | "history" | "loyalty";
+type CustomerTab = "orders" | "history" | "loyalty" | "ledger";
 
 interface CustomerJewelryFields {
     ring_size?: string;
@@ -110,7 +114,10 @@ function CustomerDetailContent() {
     // Live Orders & Interactions
     const [orders, setOrders] = useState<CustomerOrderHistoryItem[]>([]);
     const [loadingOrders, setLoadingOrders] = useState(false);
-    const [activeCustomerTab, setActiveCustomerTab] = useState<"orders" | "history" | "loyalty">("orders");
+    const [activeCustomerTab, setActiveCustomerTab] = useState<CustomerTab>("orders");
+    const [financialLedger, setFinancialLedger] = useState<PartyLedgerSummary | null>(null);
+    const [loadingLedger, setLoadingLedger] = useState(false);
+    const [storeSettings, setStoreSettings] = useState<StoreSettings | null>(null);
     const [loyaltyAccount, setLoyaltyAccount] = useState<LoyaltyAccount | null>(null);
     const [loyaltyTransactions, setLoyaltyTransactions] = useState<LoyaltyTransaction[]>([]);
     const [loadingLoyalty, setLoadingLoyalty] = useState(false);
@@ -132,6 +139,8 @@ function CustomerDetailContent() {
         preferred_metal: "Rose Gold",
         date_of_birth: "",
         anniversary: "",
+        opening_balance: "0",
+        price_level: "",
         opt_in_marketing: true,
     });
     const [saving, setSaving] = useState(false);
@@ -184,8 +193,18 @@ function CustomerDetailContent() {
                 preferred_metal: (data as unknown as CustomerJewelryFields).preferred_metal || "Rose Gold",
                 date_of_birth: data.date_of_birth || (data as unknown as CustomerJewelryFields).birthday_date || "",
                 anniversary: data.anniversary || (data as unknown as CustomerJewelryFields).anniversary_date || "",
+                opening_balance: String(data.opening_balance ?? 0),
+                price_level: data.price_level || "",
                 opt_in_marketing: effectiveMarketingOptIn,
             });
+            setLoadingLedger(true);
+            Promise.all([
+                getCustomerFinancialLedger(data.id).catch(() => null),
+                getStoreSettings().catch(() => null),
+            ]).then(([led, st]) => {
+                setFinancialLedger(led);
+                setStoreSettings(st);
+            }).finally(() => setLoadingLedger(false));
 
             // Fetch live order history from sales and sales_orders
             setLoadingOrders(true);
@@ -252,6 +271,8 @@ function CustomerDetailContent() {
                 shipping_address: (editForm.shipping_address || editForm.address) || undefined,
                 date_of_birth: editForm.date_of_birth || undefined,
                 anniversary: editForm.anniversary || undefined,
+                opening_balance: Number(editForm.opening_balance) || 0,
+                price_level: editForm.price_level.trim() || undefined,
             });
 
             // Also patch jewelry CRM fields & DPDP WhatsApp marketing consent into the record
@@ -540,6 +561,12 @@ function CustomerDetailContent() {
                                                     <span>Notes &amp; Activity</span>
                                                 </div>
                                             </SelectItem>
+                                            <SelectItem value="ledger" className="text-xs font-medium py-2">
+                                                <div className="flex items-center gap-2">
+                                                    <ReceiptText className="w-3.5 h-3.5 text-emerald-400" />
+                                                    <span>Financial Ledger</span>
+                                                </div>
+                                            </SelectItem>
                                         </SelectContent>
                                     </Select>
                                 </div>
@@ -554,6 +581,9 @@ function CustomerDetailContent() {
                                         </TabsTrigger>
                                         <TabsTrigger value="history" className="text-xs font-semibold gap-1.5">
                                             <History className="w-3.5 h-3.5" /> Notes &amp; Activity
+                                        </TabsTrigger>
+                                        <TabsTrigger value="ledger" className="text-xs font-semibold gap-1.5">
+                                            <ReceiptText className="w-3.5 h-3.5 text-emerald-400" /> Financial Ledger
                                         </TabsTrigger>
                                     </TabsList>
                                 </div>
@@ -761,6 +791,17 @@ function CustomerDetailContent() {
                                         </CardContent>
                                     </Card>
                                 </TabsContent>
+
+                                <TabsContent value="ledger" className="mt-4">
+                                    <PartyFinancialLedgerPanel
+                                        partyName={customer.name}
+                                        partyPhone={customer.phone}
+                                        partyGstin={customer.gstin}
+                                        ledger={financialLedger}
+                                        loading={loadingLedger}
+                                        storeSettings={storeSettings}
+                                    />
+                                </TabsContent>
                             </Tabs>
                         </div>
                     </div>
@@ -902,6 +943,27 @@ function CustomerDetailContent() {
                                 <Input
                                     value={editForm.bangle_size}
                                     onChange={(e) => setEditForm({ ...editForm, bangle_size: e.target.value })}
+                                    className="h-9 text-xs"
+                                />
+                            </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                            <div className="space-y-1.5">
+                                <Label className="text-xs font-semibold">Price Level Code</Label>
+                                <Input
+                                    value={editForm.price_level}
+                                    onChange={(e) => setEditForm({ ...editForm, price_level: e.target.value.toUpperCase() })}
+                                    placeholder="e.g. WHOLESALE, VIP"
+                                    className="h-9 text-xs"
+                                />
+                            </div>
+                            <div className="space-y-1.5">
+                                <Label className="text-xs font-semibold">Opening Balance (₹ Dr)</Label>
+                                <Input
+                                    type="number"
+                                    value={editForm.opening_balance}
+                                    onChange={(e) => setEditForm({ ...editForm, opening_balance: e.target.value })}
                                     className="h-9 text-xs"
                                 />
                             </div>

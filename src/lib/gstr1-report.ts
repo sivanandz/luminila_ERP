@@ -208,11 +208,13 @@ export async function buildGstr1OfficialPayload(
         sort: 'invoice_date',
     });
 
-    // Drafts are not filed. Cancelled invoices stay in the set so Table 13 can
-    // count them; the compiler omits them from the transaction tables (FIN-08,
-    // FIN-18).
+    // Drafts are not filed, cancelled invoices stay in the set so Table 13 can
+    // count them, and a TRASHED invoice is not a supply at all — it used to be
+    // filed (FIN-08, FIN-18 / INV-GST-3).
     const periodInvoices = allRegular.filter(
-        (invoice) => invoice.status !== 'draft' && inRange(invoice.invoice_date, start, end)
+        (invoice) => invoice.status !== 'draft'
+            && (invoice as { is_deleted?: boolean }).is_deleted !== true
+            && inRange(invoice.invoice_date, start, end)
     );
 
     const invoiceItems = await loadItemsByParent(
@@ -228,10 +230,12 @@ export async function buildGstr1OfficialPayload(
 
     // File notes in the period of their issue date. A note approved in a later
     // month must not be dropped here: approval writes no date, so it would be
-    // absent from every GSTR-1 (M-07). Drafts stay out; cancelled notes remain
-    // for Table 13.
+    // absent from every GSTR-1 (M-07). Cancelled notes remain for Table 13;
+    // INV-GST-3: a note that is still PENDING (not approved) is not a filed
+    // reduction yet, so only settled statuses enter the return.
+    const FILED_NOTE_STATUSES = new Set(['approved', 'refunded', 'exchanged', 'cancelled']);
     const periodNotes = allNotes.filter(
-        (note) => note.status !== 'draft' && inRange(creditNoteDate(note), start, end)
+        (note) => FILED_NOTE_STATUSES.has(String(note.status || '')) && inRange(creditNoteDate(note), start, end)
     );
 
     const noteItems = await loadItemsByParent(

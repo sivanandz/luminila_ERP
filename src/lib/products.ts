@@ -54,6 +54,12 @@ export interface Product {
     gst_rate?: number;
     /** Explicit 0% GST (exempt), distinct from an unset gst_rate. */
     gst_exempt?: boolean;
+    base_unit?: string;
+    alternate_unit?: string;
+    unit_conversion_factor?: number;
+    track_batches?: boolean;
+    track_serials?: boolean;
+    valuation_method?: 'weighted_avg' | 'fifo' | 'lifo' | 'last_purchase' | 'standard';
     location?: string;
     account_email?: string;
     is_active: boolean;
@@ -128,8 +134,11 @@ export async function getProducts(filters?: {
         if (filters?.activeOnly !== false) { // Default to true
             filterParts.push('is_active=true');
         }
-        if (typeof window !== "undefined" && pb.authStore.model?.email) {
-            filterParts.push(`account_email="${sanitizeFilter(pb.authStore.model.email)}"`);
+        // INV-4: scope by the account, not the login address — a staff member's
+        // personal email owns no rows, which showed them an empty inventory.
+        const scope = accountScopeEmail();
+        if (scope) {
+            filterParts.push(`account_email="${sanitizeFilter(scope)}"`);
         }
         if (filters?.category && filters.category !== 'All') {
             filterParts.push(`category="${sanitizeFilter(filters.category)}"`);
@@ -268,7 +277,7 @@ async function deleteAllByFilter(collection: string, filter: string): Promise<nu
 export async function getProductVariants(productId: string): Promise<ProductVariant[]> {
     try {
         const records = await pb.collection('product_variants').getFullList<ProductVariant>({
-            filter: `product="${productId}"${tenantClause()}`,
+            filter: `product="${sanitizeFilter(productId)}"${tenantClause()}`,
             sort: 'variant_name'
         });
         return records;

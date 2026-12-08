@@ -19,6 +19,7 @@ import { formatPrice } from "@/lib/utils";
 import {
     getChallan,
     updateChallanStatus,
+    convertChallanToInvoice,
     type DeliveryChallan,
     type ChallanStatus,
     CHALLAN_TYPE_LABELS,
@@ -91,6 +92,16 @@ function ChallanDetailContent() {
             await fetchChallan();
         }
         setUpdating(false);
+    };
+
+    const handleConvertToInvoice = async () => {
+        if (!challan?.id) return;
+        setUpdating(true);
+        const res = await convertChallanToInvoice(challan.id);
+        setUpdating(false);
+        if (res.success && res.invoiceId) {
+            router.push(`/invoices/detail?id=${res.invoiceId}`);
+        }
     };
 
     const handleGenerateEWayBill = () => {
@@ -257,6 +268,29 @@ function ChallanDetailContent() {
                                         <ArrowRightLeft size={16} className="mr-2" />
                                         Mark Returned
                                     </Button>
+                                )}
+                                {challan.invoice_id ? (
+                                    <Button
+                                        variant="outline"
+                                        onClick={() => router.push(`/invoices/detail?id=${challan.invoice_id}`)}
+                                        className="w-full border-emerald-500/40 text-emerald-400"
+                                    >
+                                        <FileText size={16} className="mr-2" />
+                                        View Tax Invoice
+                                    </Button>
+                                ) : (
+                                    challan.status !== 'cancelled' &&
+                                    challan.challan_type !== 'stock_transfer' &&
+                                    challan.challan_type !== 'sale_return' && (
+                                        <Button
+                                            onClick={handleConvertToInvoice}
+                                            disabled={updating}
+                                            className="w-full bg-emerald-600 hover:bg-emerald-500"
+                                        >
+                                            <FileText size={16} className="mr-2" />
+                                            Convert to Tax Invoice
+                                        </Button>
+                                    )
                                 )}
                                 {canCancel && (
                                     <Button

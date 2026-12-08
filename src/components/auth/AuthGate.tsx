@@ -4,6 +4,8 @@ import { useEffect } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "@/contexts/AuthContext";
 import { isPublicAppPath } from "@/lib/public-surfaces";
+import { pb } from "@/lib/pocketbase";
+import { isWhatsAppConfigured } from "@/lib/whatsapp";
 
 /**
  * Route-level authentication gate.
@@ -20,6 +22,28 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
     const isPublic = isPublicAppPath(pathname);
     const mustRedirect = !isLoading && !isValid && !isPublic;
+
+    // SEC-1: the dev server has no desktop shell to inject the sidecar token,
+    // and rendering it into unauthenticated pages exposed it to any visitor.
+    // A signed-in operator fetches it from an authenticated route instead.
+    useEffect(() => {
+        if (!isValid || process.env.NODE_ENV === "production") return;
+        if (isWhatsAppConfigured()) return;
+        const token = pb.authStore.token;
+        void fetch("/api/whatsapp/sidecar-token", {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            cache: "no-store",
+        })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data: { token?: string } | null) => {
+                if (data?.token && typeof window !== "undefined") {
+                    window.__WPPCONNECT_SECRET__ = data.token;
+                }
+            })
+            .catch(() => {
+                /* WhatsApp simply stays unconfigured this session */
+            });
+    }, [isValid]);
 
     useEffect(() => {
         if (!mustRedirect) return;

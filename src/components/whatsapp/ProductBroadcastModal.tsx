@@ -286,8 +286,9 @@ export function ProductBroadcastModal({
             const summaryParts: string[] = [];
             if (res.statusPosted) summaryParts.push("WhatsApp Status");
             if (res.channelsSent > 0) summaryParts.push(`${res.channelsSent} Channel(s)`);
-            if (selectedCommunities.length > 0) summaryParts.push(`${selectedCommunities.length} Community Announcement(s)`);
-            if (selectedGroups.length > 0) summaryParts.push(`${selectedGroups.length} Group(s)`);
+            // WA-10: report what the broadcast actually delivered. Counting the
+            // selected groups/communities toasted success on 0 deliveries.
+            if (res.groupsSent > 0) summaryParts.push(`${res.groupsSent} Group/Community post(s)`);
             if (res.customersQueued > 0) summaryParts.push(`${res.customersQueued} Customer(s) queued`);
 
             if (summaryParts.length > 0) {

@@ -495,7 +495,11 @@ export function readCartHash(internalNotes?: string): string | null {
 export async function resolveVariantForProduct(
     client: PocketBase,
     productId: string,
-    preferredVariantId?: string
+    preferredVariantId?: string,
+    /** SF-8: the store account. A server tenant client authenticates as a
+     *  superuser whose email is not the store's account_email, so deriving the
+     *  tenant from the session hid every variant and failed the order. */
+    accountEmail?: string
 ): Promise<string> {
     if (preferredVariantId) return preferredVariantId;
     // Ask for two rows, not one: a blind `getList(1, 1)` would silently sell the
@@ -509,7 +513,8 @@ export async function resolveVariantForProduct(
             {
                 product: productId,
                 tenant: String(
-                    (client.authStore.record as { account_email?: string; email?: string } | null)?.account_email
+                    accountEmail
+                    || (client.authStore.record as { account_email?: string; email?: string } | null)?.account_email
                     || (client.authStore.record as { email?: string } | null)?.email
                     || ''
                 ).trim().toLowerCase(),

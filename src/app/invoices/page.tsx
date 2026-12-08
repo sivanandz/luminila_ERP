@@ -196,9 +196,11 @@ export default function InvoicesPage() {
         }
     };
 
-    // Calculate totals. A cancelled invoice is not a sale or a receivable;
-    // including it made the register disagree with GSTR-1 and reports (M-11).
-    const activeInvoices = invoices.filter((inv) => inv.status !== 'cancelled');
+    // Calculate totals. A cancelled invoice is not a sale or a receivable, and
+    // a credit note reduces revenue — it must never be ADDED to it (M-11 /
+    // INV-GST-5: credit notes are created by the returns flow with their own
+    // linkage, so they are excluded from the register totals here).
+    const activeInvoices = invoices.filter((inv) => inv.status !== 'cancelled' && inv.invoice_type !== 'credit_note');
     const totalRevenue = activeInvoices.reduce((sum, inv) => sum + inv.grand_total, 0);
     const paidAmount = activeInvoices.reduce((sum, inv) => sum + (inv.paid_amount || 0), 0);
     const pendingAmount = Math.max(0, totalRevenue - paidAmount);

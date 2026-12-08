@@ -6,6 +6,9 @@ export const dynamic = 'force-dynamic';
 
 // Fallback high-res jewelry image
 const DEFAULT_JEWELRY_IMAGE = 'https://images.unsplash.com/photo-1599643478518-a784e5dc4c8f?w=800&auto=format&fit=crop&q=80';
+// INV-1: only raster types are served inline. An SVG would run script on this
+// origin, and the response is reachable by anyone holding the link.
+const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 export async function GET(req: NextRequest) {
     try {
@@ -49,15 +52,15 @@ export async function GET(req: NextRequest) {
             return NextResponse.redirect(DEFAULT_JEWELRY_IMAGE);
         }
 
-        // 1. If explicit HTTP image_url exists
-        if (product.image_url && product.image_url.startsWith('http')) {
+        // 1. If explicit HTTP image_url exists (INV-1: only a real http(s) URL is followed)
+        if (product.image_url && /^https?:\/\//i.test(product.image_url)) {
             return NextResponse.redirect(product.image_url);
         }
 
         // 2. If base64 data URI in image_data exists
         if (product.image_data && typeof product.image_data === 'string' && product.image_data.startsWith('data:image')) {
             const matches = product.image_data.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+);base64,(.+)$/);
-            if (matches && matches.length === 3) {
+            if (matches && matches.length === 3 && INLINE_IMAGE_TYPES.has(matches[1])) {
                 const contentType = matches[1];
                 const buffer = Buffer.from(matches[2], 'base64');
                 return new NextResponse(buffer, {
@@ -65,7 +68,9 @@ export async function GET(req: NextRequest) {
                     headers: {
                         'Content-Type': contentType,
                         'Content-Length': buffer.length.toString(),
-                        'Cache-Control': 'public, max-age=86400, s-maxage=86400'
+                        'Cache-Control': 'public, max-age=86400, s-maxage=86400',
+                        'X-Content-Type-Options': 'nosniff',
+                        "Content-Security-Policy": "default-src 'none'; sandbox"
                     }
                 });
             }

@@ -172,11 +172,23 @@ export function AdminApprovalModal({
             setErrorMessage("Please select an administrator account.");
             return;
         }
+        // WA-2: binding locks destructive actions to this admin, so it needs the
+        // selected admin's own credentials — any operator used to be able to
+        // bind an arbitrary account without proving it.
+        if (!adminPassword) {
+            setErrorMessage("Enter the selected administrator's password to bind this instance.");
+            return;
+        }
 
         setBindingLoading(true);
         setErrorMessage(null);
 
         try {
+            const approval = await verifyAdminApproval(selected.email, adminPassword, selected.id);
+            if (!approval.success) {
+                setErrorMessage(approval.error || "The selected administrator's credentials are invalid.");
+                return;
+            }
             const operatorEmail = user?.email || "admin@luminila.local";
             const newBinding = await bindWhatsAppAccount(
                 { id: selected.id, email: selected.email, name: selected.name },
@@ -353,6 +365,19 @@ export function AdminApprovalModal({
                                                 </option>
                                             ))}
                                         </select>
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-xs font-medium text-foreground mb-1.5">
+                                            Admin Password (proof of possession)
+                                        </label>
+                                        <input
+                                            type="password"
+                                            value={adminPassword}
+                                            onChange={(e) => setAdminPassword(e.target.value)}
+                                            autoComplete="current-password"
+                                            className="w-full text-xs bg-muted/40 border border-border rounded-xl px-3 py-2.5 text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                                        />
                                     </div>
 
                                     {connectedPhone && (

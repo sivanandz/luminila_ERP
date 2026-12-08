@@ -104,7 +104,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                     // Any server-side rejection means the stored token no longer
                     // represents a live account (A-20/A10). Only a transport
                     // failure (status 0 / no status) may keep the session.
-                    if (err instanceof ClientResponseError) {
+                    // SEC-12: `status === 0` is offline — the old code cleared the
+                    // session on reload whenever the network was down.
+                    if (err instanceof ClientResponseError && err.status !== 0) {
                         pb.authStore.clear();
                     }
                 }

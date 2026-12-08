@@ -460,6 +460,20 @@ export async function POST(req: Request) {
                 throw replayErr;
             }
             if (existing) {
+                // SF-9: an idempotency key reused with a different payment method
+                // must not look like a successful payment of the earlier order.
+                const storedMethod = String((existing as { payment_method?: string }).payment_method || "");
+                const requestedMethod = String(body.paymentMethod || "");
+                if (storedMethod && requestedMethod && storedMethod !== requestedMethod) {
+                    return NextResponse.json(
+                        {
+                            success: false,
+                            code: "PAYMENT_METHOD_CHANGED",
+                            error: "This checkout was already submitted with a different payment method. Start a new checkout.",
+                        },
+                        { status: 409, headers: CORS_HEADERS }
+                    );
+                }
                 // The idempotency key proves "same checkout session"; the cart
                 // hash proves the payload is unchanged. A retry with edited
                 // lines must not silently return the old order (ORD-17).
@@ -671,6 +685,7 @@ export async function POST(req: Request) {
                 // A variant can carry its own price adjustment; ignoring it let
                 // the buyer pay the bare product price (SF-15).
                 let variantAdjustment = 0;
+                let resolvedVariantId = "";
                 const requestedVariantId = typeof item.variantId === "string" && item.variantId ? item.variantId : "";
                 if (requestedVariantId) {
                     const variant = await client.collection("product_variants").getOne(requestedVariantId).catch(() => null);
@@ -681,6 +696,22 @@ export async function POST(req: Request) {
                         );
                     }
                     variantAdjustment = Number(variant.price_adjustment) || 0;
+                    resolvedVariantId = requestedVariantId;
+                } else {
+                    // SF-7: a single-variant product is priced with that variant's
+                    // adjustment too. Two or more variants are left unresolved —
+                    // the stock check below refuses an ambiguous line.
+                    const list = await client
+                        .collection("product_variants")
+                        .getList(1, 2, {
+                            filter: `product = "${sanitizeFilter(item.productId)}"`,
+                            fields: "id,price_adjustment",
+                        })
+                        .catch(() => null);
+                    if (list && list.items.length === 1) {
+                        resolvedVariantId = String(list.items[0].id);
+                        variantAdjustment = Number((list.items[0] as { price_adjustment?: number }).price_adjustment) || 0;
+                    }
                 }
                 const verifiedPrice = getChannelPriceFromList(
                     {
@@ -703,7 +734,7 @@ export async function POST(req: Request) {
                 calculatedSubtotal += verifiedPrice * qty;
                 validatedItems.push({
                     productId: item.productId,
-                    variantId: typeof item.variantId === "string" && item.variantId ? item.variantId : undefined,
+                    variantId: resolvedVariantId || undefined,
                     sku: dbProd.sku || item.sku || "",
                     name: dbProd.name || item.name || "Jewelry Item",
                     price: verifiedPrice,
@@ -798,14 +829,22 @@ export async function POST(req: Request) {
                         }
                         appliedDiscountId = String(discountRec.id || '');
                     }
-                } else if (code === "FESTIVE10" && calculatedSubtotal >= 1499) {
-                    // Server port of the storefront UI rule (P0-6): minimum
-                    // cart ₹1,499, then flat 10%. No unbounded fallback.
-                    verifiedDiscount = Math.round(calculatedSubtotal * 0.10);
-                } else if (code === "MYCART49" && calculatedSubtotal >= 799) {
-                    // Server port of the client-only coupon (§12.9 P0-6):
-                    // minimum cart ₹799, flat ₹49.
-                    verifiedDiscount = 49;
+                } else if (code === "FESTIVE10" || code === "MYCART49") {
+                    // SF-4: the built-in codes apply only while the store has no
+                    // row for them. A deactivated DB row must DISABLE the code —
+                    // the active-only lookup above hid it and fell through here.
+                    const defined = await client.collection("discounts").getFirstListItem(
+                        `code = "${sanitizeFilter(code)}" && account_email = "${sanitizeFilter(boundAdminEmail)}"`
+                    ).catch(() => null);
+                    if (!defined && code === "FESTIVE10" && calculatedSubtotal >= 1499) {
+                        // Server port of the storefront UI rule (P0-6): minimum
+                        // cart ₹1,499, then flat 10%. No unbounded fallback.
+                        verifiedDiscount = Math.round(calculatedSubtotal * 0.10);
+                    } else if (!defined && code === "MYCART49" && calculatedSubtotal >= 799) {
+                        // Server port of the client-only coupon (§12.9 P0-6):
+                        // minimum cart ₹799, flat ₹49.
+                        verifiedDiscount = 49;
+                    }
                 }
             }
             verifiedDiscount = Math.max(0, Math.min(calculatedSubtotal, verifiedDiscount));
@@ -948,7 +987,14 @@ export async function POST(req: Request) {
                     throw replayErr;
                 }
                 if (!raced) throw createErr;
-                salesOrder = raced;
+                // SF-1: another request won the insert. Its lines, stock and
+                // coupon writes are either done or in flight; creating a second
+                // set of items here made the count check fail and CANCELLED the
+                // winner's order. Answer like a replay instead.
+                return NextResponse.json(
+                    { success: true, orderId: raced.id, txnId, syncedToDb: true, duplicate: true },
+                    { status: 200, headers: CORS_HEADERS }
+                );
             }
 
             persistedOrderId = salesOrder.id;
@@ -963,7 +1009,7 @@ export async function POST(req: Request) {
                 // Resolve variant relations first (cost receipts are variant-keyed).
                 for (const item of validatedItems) {
                     if (!item.variantId) {
-                        item.variantId = await resolveVariantForProduct(client, item.productId);
+                        item.variantId = await resolveVariantForProduct(client, item.productId, undefined, boundAdminEmail);
                     }
                 }
 
@@ -1017,6 +1063,32 @@ export async function POST(req: Request) {
                     },
                     { status: 500, headers: CORS_HEADERS }
                 );
+            }
+
+            // Count the coupon use only after the order and its lines exist, so
+            // a rolled-back checkout does not burn the code (SF-18).
+            // SW-06: never swallow these writes. A discount applied without its
+            // counter/usage row lets a usage-limited coupon be redeemed past its
+            // cap and breaks per-customer limits. Let failures reach the outer
+            // catch so the caller is told the checkout did not fully succeed.
+            //
+            // SF-4: this must run BEFORE the online prepare branch returns —
+            // online orders used to exit above without ever consuming a use, so
+            // a usage-capped coupon was unlimited through Razorpay.
+            if (appliedDiscountId) {
+                await client
+                    .collection("discounts")
+                    .update(appliedDiscountId, { "used_count+": 1 });
+                await client
+                    .collection("discount_usage")
+                    .create({
+                        account_email: boundAdminEmail,
+                        discount: appliedDiscountId,
+                        discount_amount: verifiedDiscount,
+                        amount_saved: verifiedDiscount,
+                        order_value: calculatedSubtotal,
+                        order: persistedOrderId,
+                    });
             }
 
             // Consent ledger (A30): placing the order records transactional
@@ -1199,28 +1271,6 @@ export async function POST(req: Request) {
                 } catch (markErr) {
                     console.warn("[order] aggregate marker write failed:", markErr);
                 }
-            }
-
-            // Count the coupon use only after the order and its lines exist, so
-            // a rolled-back checkout does not burn the code (SF-18).
-            // SW-06: never swallow these writes. A discount applied without its
-            // counter/usage row lets a usage-limited coupon be redeemed past its
-            // cap and breaks per-customer limits. Let failures reach the outer
-            // catch so the caller is told the checkout did not fully succeed.
-            if (appliedDiscountId) {
-                await client
-                    .collection("discounts")
-                    .update(appliedDiscountId, { "used_count+": 1 });
-                await client
-                    .collection("discount_usage")
-                    .create({
-                        account_email: boundAdminEmail,
-                        discount: appliedDiscountId,
-                        discount_amount: verifiedDiscount,
-                        amount_saved: verifiedDiscount,
-                        order_value: calculatedSubtotal,
-                        order: persistedOrderId,
-                    });
             }
 
             pbSyncSuccess = true;

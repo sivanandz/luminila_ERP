@@ -135,9 +135,16 @@ export async function getStorefrontBinding(preferredEmail?: string): Promise<Sto
                 customDomain: DEFAULT_BINDING.customDomain,
             };
         }
-        console.warn("[getStorefrontBinding] Requested storefront has no settings, using the default binding");
+        console.warn("[getStorefrontBinding] Requested storefront has no settings; using the default brand for it");
     } catch (e) {
         console.warn("[getStorefrontBinding] Error resolving storefront binding:", e);
     }
-    return DEFAULT_BINDING;
+    // SF-3: never fall back to another account. The caller has already
+    // allow-listed this tenant, so it keeps its own identity with the default
+    // brand instead of being handed the default binding's tokens.
+    return {
+        boundAdminEmail: cleanEmail,
+        brandName: DEFAULT_BINDING.brandName,
+        customDomain: DEFAULT_BINDING.customDomain,
+    };
 }

@@ -43,6 +43,8 @@ interface LegacyStoreSettings {
     accountNumber?: string;
     ifsc?: string;
     branch?: string;
+    upiId?: string;
+    upi_id?: string;
     invoiceTerms?: string;
     invoiceFooter?: string;
     companyLogo?: string | null;
@@ -113,6 +115,7 @@ export function InvoiceTemplateRenderer({
         bank_account_no: storeSettings?.bank_account_no || legacySettings?.accountNumber || "",
         bank_ifsc: storeSettings?.bank_ifsc || legacySettings?.ifsc || "",
         bank_branch: storeSettings?.bank_branch || legacySettings?.branch || "",
+        upi_id: storeSettings?.upi_id || legacySettings?.upiId || legacySettings?.upi_id || "",
         invoice_terms: storeSettings?.invoice_terms || legacySettings?.invoiceTerms || "",
         invoice_footer: storeSettings?.invoice_footer || legacySettings?.invoiceFooter || "Thank you for your business!",
         store_logo: storeSettings?.companyLogo || legacySettings?.companyLogo || storeSettings?.store_logo || "",
@@ -431,10 +434,27 @@ export function InvoiceTemplateRenderer({
                             </div>
                         )}
 
-                        <div className="mt-3 p-2 bg-slate-50 border border-slate-200 rounded text-[11px] space-y-0.5">
-                            <div className="font-bold text-slate-900">Bank Transfer Details:</div>
-                            <div>Bank: <span className="font-semibold">{s.bank_name}</span> | A/C: <span className="font-mono font-semibold">{s.bank_account_no}</span></div>
-                            <div>IFSC: <span className="font-mono font-semibold">{s.bank_ifsc}</span> | Branch: {s.bank_branch}</div>
+                        <div className="mt-3 p-2 bg-slate-50 border border-slate-200 rounded text-[11px] flex items-start justify-between gap-3">
+                            <div className="space-y-0.5">
+                                <div className="font-bold text-slate-900">Bank Transfer Details:</div>
+                                <div>Bank: <span className="font-semibold">{s.bank_name}</span> | A/C: <span className="font-mono font-semibold">{s.bank_account_no}</span></div>
+                                <div>IFSC: <span className="font-mono font-semibold">{s.bank_ifsc}</span> | Branch: {s.bank_branch}</div>
+                                {s.upi_id && (
+                                    <div>UPI ID: <span className="font-mono font-semibold">{s.upi_id}</span></div>
+                                )}
+                            </div>
+                            {s.upi_id && (
+                                <div className="text-center shrink-0">
+                                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                                    <img
+                                        src={`https://api.qrserver.com/v1/create-qr-code/?size=72x72&data=${encodeURIComponent(
+                                            `upi://pay?pa=${s.upi_id}&pn=${s.store_name || "Store"}&am=${Math.max(0, (invoice.grand_total || 0) - (invoice.paid_amount || 0)).toFixed(2)}&cu=INR`
+                                        )}`}
+                                        alt="UPI QR"
+                                        className="w-14 h-14 border border-slate-200 rounded bg-white p-0.5"
+                                    />
+                                </div>
+                            )}
                         </div>
                     </div>
 
@@ -697,11 +717,29 @@ export function InvoiceTemplateRenderer({
             {/* Totals & Financials */}
             <div className="grid grid-cols-2 gap-8 my-6 pt-4 border-t border-slate-200 text-xs">
                 <div>
-                    <div className="p-3 bg-slate-50 border border-slate-200 rounded text-[11px] space-y-1">
-                        <div className="font-bold text-slate-800">Bank Details for Payment:</div>
-                        <div>Bank: <span className="font-semibold">{s.bank_name}</span></div>
-                        <div>A/C Number: <span className="font-mono font-semibold">{s.bank_account_no}</span></div>
-                        <div>IFSC: <span className="font-mono font-semibold">{s.bank_ifsc}</span> | Branch: {s.bank_branch}</div>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded text-[11px] space-y-1 flex items-start justify-between gap-3">
+                        <div className="space-y-1">
+                            <div className="font-bold text-slate-800">Bank Details for Payment:</div>
+                            <div>Bank: <span className="font-semibold">{s.bank_name}</span></div>
+                            <div>A/C Number: <span className="font-mono font-semibold">{s.bank_account_no}</span></div>
+                            <div>IFSC: <span className="font-mono font-semibold">{s.bank_ifsc}</span> | Branch: {s.bank_branch}</div>
+                            {s.upi_id && (
+                                <div>UPI ID: <span className="font-mono font-semibold">{s.upi_id}</span></div>
+                            )}
+                        </div>
+                        {s.upi_id && (
+                            <div className="text-center shrink-0">
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                    src={`https://api.qrserver.com/v1/create-qr-code/?size=76x76&data=${encodeURIComponent(
+                                        `upi://pay?pa=${s.upi_id}&pn=${s.store_name || "Store"}&am=${Math.max(0, (invoice.grand_total || 0) - (invoice.paid_amount || 0)).toFixed(2)}&cu=INR`
+                                    )}`}
+                                    alt="UPI QR"
+                                    className="w-16 h-16 border border-slate-200 rounded bg-white p-0.5"
+                                />
+                                <div className="text-[9px] text-slate-500 mt-0.5">Scan to Pay</div>
+                            </div>
+                        )}
                     </div>
 
                     {/* Installments History Preview if any */}

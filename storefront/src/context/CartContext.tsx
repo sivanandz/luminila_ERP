@@ -27,6 +27,15 @@ function variantsOf(product: StorefrontProduct) {
     return Array.isArray(product.variants) ? product.variants : [];
 }
 
+/**
+ * SF-7: the unit price of a cart line — the product price plus the selected
+ * variant's adjustment, which is exactly what the order API charges.
+ */
+export function cartLineUnitPrice(item: { product: StorefrontProduct; variantId?: string }): number {
+    const variant = item.variantId ? variantsOf(item.product).find((v) => v.id === item.variantId) : undefined;
+    return Math.max(0, Number(item.product.website_price) || 0) + (Number(variant?.price_adjustment) || 0);
+}
+
 /** Stock available for the line's selected variant, falling back to the product total. */
 function stockForLine(product: StorefrontProduct, variantId?: string): number {
     if (variantId) {
@@ -57,6 +66,10 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         // variant, so a stale persisted cart must not be sent as-is.
         getStorefrontCatalog()
             .then((catalog) => {
+                // SF-11: an empty catalog means the ERP was unreachable (or the
+                // shop is empty), not that every line sold out — pruning against
+                // it wiped the whole bag on any transient outage.
+                if (catalog.length === 0) return;
                 const byId = new Map(catalog.map((p) => [p.id, p]));
                 const refreshed = parsed.flatMap((item) => {
                     const fresh = byId.get(item.product.id);
@@ -199,7 +212,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     };
 
     const cartCount = cart.reduce((sum, i) => sum + i.quantity, 0);
-    const cartSubtotal = cart.reduce((sum, i) => sum + i.product.website_price * i.quantity, 0);
+    const cartSubtotal = cart.reduce((sum, i) => sum + cartLineUnitPrice(i) * i.quantity, 0);
     const needsVariantSelection = cart.some(
         (i) => variantsOf(i.product).length > 1 && !i.variantId
     );

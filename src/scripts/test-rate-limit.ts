@@ -72,6 +72,9 @@ test('forwarding headers are ignored unless a trusted proxy is configured (T-06)
     });
     const key = clientKeyFromHeaders(forged);
     assert.ok(key.startsWith('direct:'), `forged headers must not select a bucket, got ${key}`);
+    // A route that opts into a shared bucket gets it — forged headers still cannot pick another one.
+    assert.equal(clientKeyFromHeaders(forged, 'otp'), 'otp');
+    assert.equal(clientKeyFromHeaders(new Headers(), 'otp'), 'otp');
 });
 
 test('the client key uses the right-most untrusted forwarded hop when proxy trust is on', () => {

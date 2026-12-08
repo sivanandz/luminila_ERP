@@ -785,7 +785,11 @@ export async function processRefund(
         Math.round(((Number(cn.grand_total) || 0) - deduction) * 100) / 100
     );
     const method = String(refundMethod || 'cash').toLowerCase();
-    const reference = refundReference || `REFUND-${cn.credit_note_number || id}`;
+    // INV-GST-6: a deterministic REFUND-<number> made two terminals' claims
+    // identical, so both passed the "did my reference survive?" check and both
+    // paid out. Every refund needs its own reference.
+    const reference = refundReference?.trim()
+        || `REFUND-${cn.credit_note_number || id}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
     await pb.collection('credit_notes').update(id, {
         status: 'refunded',
@@ -976,7 +980,7 @@ export async function createReturnFromInvoice(
     const priorReturns = await pb
         .collection('credit_note_items')
         .getFullList<{ original_invoice_item?: string; quantity?: number }>({
-            filter: `credit_note.original_invoice="${sanitizeFilter(invoiceId)}" && credit_note.status != "cancelled"`,
+            filter: `credit_note.original_invoice="${sanitizeFilter(invoiceId)}" && credit_note.status != "cancelled" && account_email = "${sanitizeFilter(getCurrentTenantEmail())}"`,
             fields: 'original_invoice_item,quantity,account_email',
         })
         .catch((err) => {
@@ -1281,6 +1285,10 @@ export async function processExchange(
     // touching stock at all.
     const variantCache = new Map<string, ProductVariant>();
     for (const item of newItems) {
+        // INV-GST-6: a negative quantity deducted negative stock (minting units).
+        if (!Number.isFinite(Number(item.quantity)) || Number(item.quantity) < 1) {
+            throw new Error(`Replacement quantity for "${item.description}" must be at least 1.`);
+        }
         if (!item.variant_id) {
             throw new Error(`Variant ID missing for replacement item "${item.description}"`);
         }
@@ -1355,7 +1363,12 @@ export async function processExchange(
         replacementTotalPaise += split.totalPaise;
     }
     const replacementTotal = toRupees(replacementTotalPaise); // tax-inclusive
-    const creditValue = creditNote.grand_total;
+    // INV-GST-6: the QC / reverse-logistics deduction recorded at approval
+    // reduces the credit the customer may apply, exactly as the refund path does.
+    const creditValue = Math.max(
+        0,
+        Math.round(((Number(creditNote.grand_total) || 0) - parseQcDeduction(creditNote.notes)) * 100) / 100
+    );
     const balanceDue = replacementTotal - creditValue; // Positive = customer pays more, Negative = store refunds customer
 
     // 3. TRACKED MUTATIONS: deduct stock, record payments, then mark the note
@@ -1414,6 +1427,23 @@ export async function processExchange(
     };
 
     try {
+        // INV-GST-6: claim the note before any stock or money moves. Without an
+        // atomic claim the same approved note could be BOTH refunded and
+        // exchanged by two terminals (both passed the status check).
+        const claimToken = `EXCHANGE-CLAIM-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+        await pb.collection('credit_notes').update(creditNoteId, {
+            status: 'exchanged',
+            refund_method: paymentMethod || 'exchange',
+            refund_reference: claimToken,
+            refunded_at: new Date().toISOString(),
+        });
+        markedExchanged = true;
+        const claimed = await pb.collection('credit_notes').getOne<{ refund_reference?: string }>(creditNoteId);
+        if (claimed.refund_reference !== claimToken) {
+            markedExchanged = false;
+            throw new Error('This credit note is already being settled by another session.');
+        }
+
         // 3a. INVENTORY UPDATE: Deduct stock for replacement items
         for (const item of pricedItems) {
             try {
@@ -1531,6 +1561,7 @@ export async function processExchange(
                 }
             } else {
                 await pb.collection('activity_logs').create({
+                    account_email: accountScopeEmail(),
                     action: 'CASH_REFUND_OUTSIDE_SHIFT',
                     entity_type: 'credit_notes',
                     entity_id: creditNoteId,

@@ -570,12 +570,16 @@ export async function processRazorpayWebhookEvent(
         // H-12: gateway-checkout capture carries the ERP id on the Razorpay
         // ORDER (payment.order_id), never in payment.notes. Resolve it through
         // gateway_order_id, scoped by the tenant in the signed order notes.
-        if (!orderId && (payment?.order_id || gatewayOrder?.id) && tenantEmail) {
+        // POS-3: resolve on a tenant client — the shared module client has no
+        // session inside a webhook route, so the lookup always came back empty
+        // and every gateway-checkout capture was refused with a permanent 409.
+        const tenantClient = tenantEmail ? await createTenantClient(tenantEmail) : null;
+        if (!orderId && (payment?.order_id || gatewayOrder?.id) && tenantClient) {
             const gatewayOrderId = String(payment?.order_id || gatewayOrder?.id);
-            const matched = await pb
+            const matched = await tenantClient
                 .collection('sales_orders')
                 .getFirstListItem(
-                    `gateway_order_id="${sanitizeFilter(gatewayOrderId)}" && account_email="${sanitizeFilter(tenantEmail)}"`
+                    `gateway_order_id="${sanitizeFilter(gatewayOrderId)}" && account_email="${sanitizeFilter(String(tenantEmail))}"`
                 )
                 .catch(() => null);
             orderId = String((matched as { id?: string } | null)?.id || '');
@@ -591,7 +595,7 @@ export async function processRazorpayWebhookEvent(
         if (orderId) {
             try {
                 // CO-08: the whole settlement runs on a per-tenant client.
-                const db = await createTenantClient(tenantEmail);
+                const db = tenantClient ?? await createTenantClient(tenantEmail);
                 // PAY-5: a failed load must not read as "nothing processed yet";
                 // the outer catch reports the failure so Razorpay retries.
                 const processedEvents = await loadProcessedEvents(db);

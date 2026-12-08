@@ -286,7 +286,16 @@ export async function resolveStockTargets(
         });
     }
 
-    return targets;
+    // SF-6: two lines for the same target must be checked and applied as one
+    // quantity; checked separately each passed against the full stock.
+    const merged = new Map<string, StockTarget>();
+    for (const target of targets) {
+        const key = `${target.kind}:${target.id}`;
+        const existing = merged.get(key);
+        if (existing) existing.quantity += target.quantity;
+        else merged.set(key, { ...target });
+    }
+    return [...merged.values()];
 }
 
 /** Best-effort availability check callers run before writing any order rows. */

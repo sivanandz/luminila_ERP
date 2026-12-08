@@ -7,15 +7,17 @@ import { pb } from './pocketbase';
 import { sendMessage, getTenantWhatsAppSessionId } from './whatsapp';
 import { isWhatsAppOptedOut } from './whatsapp-crm';
 
+const inrFormatter = new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    maximumFractionDigits: 0,
+});
+
 /**
  * Format currency in Indian numbering system
  */
 function formatINR(amount: number): string {
-    return new Intl.NumberFormat('en-IN', {
-        style: 'currency',
-        currency: 'INR',
-        maximumFractionDigits: 0,
-    }).format(amount);
+    return inrFormatter.format(amount);
 }
 
 /**

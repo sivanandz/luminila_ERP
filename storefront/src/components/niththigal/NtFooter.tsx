@@ -22,7 +22,10 @@ const POLICY_PATHS: Partial<Record<NtFooterLink["action"], string>> = {
 function pageHref(href: string): string {
     const value = (href || "").trim();
     if (value.startsWith("#")) return `/${value}`;
-    return value || "/";
+    // SF-12: a CMS link may only be a same-origin path or an http(s) URL.
+    if (value.startsWith("/") && !value.startsWith("//")) return value;
+    if (/^https?:\/\//i.test(value)) return value;
+    return "/";
 }
 
 /**
@@ -75,7 +78,7 @@ function FooterLink({ link }: { link: NtFooterLink }) {
 
     const raw = (link.href || "").trim();
     const hash = raw.startsWith("#") ? raw : raw.startsWith("/#") ? raw.slice(1) : "";
-    const destination = raw.startsWith("#") ? `/${raw}` : raw || "/";
+    const destination = pageHref(raw);
 
     return (
         <a

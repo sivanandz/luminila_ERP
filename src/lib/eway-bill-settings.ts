@@ -134,7 +134,7 @@ export async function testEwayBillConnection(input: EwayBillConfig): Promise<Ewa
         return {
             ok: false,
             notConfigured: true,
-            message: 'E-way Bill is not configured: client ID, client secret, username and password are all required.',
+            message: 'E-way Bill is not configured: client ID, client secret, username and password are required. Stored secrets are never sent to the browser, so re-enter them to run this test.',
         };
     }
 

@@ -11,6 +11,9 @@ import {
 import { authenticateOperator, hasCapability, tenantAccessAllowed } from "@/lib/api-auth";
 import { isSingleAccountMode } from "@/lib/deployment-mode";
 
+/** POS-1: gateway ids are interpolated into gateway URLs, so only id characters pass. */
+const GATEWAY_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
 export async function POST(req: Request) {
     try {
         const body = await req.json().catch(() => ({}));
@@ -67,8 +70,8 @@ export async function POST(req: Request) {
 
         if (action === "razorpay_fetch_status") {
             const paymentLinkId = String(p.paymentLinkId ?? "");
-            if (!paymentLinkId) {
-                return NextResponse.json({ success: false, error: "paymentLinkId is required" }, { status: 400 });
+            if (!GATEWAY_ID.test(paymentLinkId)) {
+                return NextResponse.json({ success: false, error: "Invalid payment link id" }, { status: 400 });
             }
             const result = await serverFetchRazorpayStatus(paymentLinkId);
             // M-05: the gateway is deployment-wide, so a caller must not read
@@ -108,8 +111,8 @@ export async function POST(req: Request) {
 
         if (action === "phonepe_status") {
             const transactionId = String(p.transactionId ?? "");
-            if (!transactionId) {
-                return NextResponse.json({ success: false, error: "transactionId is required" }, { status: 400 });
+            if (!GATEWAY_ID.test(transactionId)) {
+                return NextResponse.json({ success: false, error: "Invalid transaction id" }, { status: 400 });
             }
             const result = await serverCheckPhonePeStatus(transactionId);
             return NextResponse.json(result, { status: result.success ? 200 : 400 });

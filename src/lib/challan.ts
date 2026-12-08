@@ -6,7 +6,7 @@
 import { getCurrentTenantEmail, pb, sanitizeFilter } from './pocketbase';
 import { ClientResponseError } from 'pocketbase';
 import { toast } from 'sonner';
-import { getStoreSettings } from './invoice';
+import { getStoreSettings, createInvoice } from './invoice';
 import { getNextSequenceNumber, createWithUniqueRetry } from './sequence-generator';
 import { normalizeDateBounds } from './utils';
 import { calculateGST, getStateCode, GST_RATES } from './gst';
@@ -47,6 +47,7 @@ export interface DeliveryChallan {
     challan_date: string;
     challan_type: ChallanType;
     status: ChallanStatus;
+    billed_status?: 'unbilled' | 'billed' | 'not_applicable';
     consignor_name: string;
     consignor_gstin?: string;
     consignor_address?: string;
@@ -120,6 +121,8 @@ interface DeliveryChallanRecord {
     delivery_date: string;
     challan_type?: ChallanType;
     status?: ChallanStatus;
+    billed_status?: 'unbilled' | 'billed' | 'not_applicable';
+    invoice?: string;
     consignor_name?: string;
     consignee_name?: string;
     consignee_address?: string;
@@ -225,6 +228,13 @@ export async function createChallan(
                     challan_date: challan.challan_date,
                     challan_type: challan.challan_type,
                     status: challan.status || 'draft',
+                    billed_status: challan.billed_status || (
+                        challan.challan_type === 'stock_transfer' || challan.challan_type === 'sale_return'
+                            ? 'not_applicable'
+                            : challan.invoice_id
+                            ? 'billed'
+                            : 'unbilled'
+                    ),
                     customer: challan.consignee_id || '',
                     order: challan.sales_order_id || '',
                     delivery_date: challan.challan_date || '',
@@ -435,6 +445,8 @@ export async function getChallans(filters?: {
             challan_date: ch.delivery_date, // Map delivery_date to challan_date
             challan_type: ch.challan_type || 'other',
             status: ch.status || 'draft',
+            billed_status: ch.billed_status || (ch.invoice ? 'billed' : 'unbilled'),
+            invoice_id: ch.invoice || undefined,
             consignor_name: ch.consignor_name || '',
             consignee_name: ch.consignee_name || '',
             consignee_address: ch.consignee_address || '',
@@ -636,5 +648,117 @@ export async function generateChallanFromOrder(
         console.error('Error generating challan from order:', error);
         toast.error('Failed to generate challan from order');
         return { success: false };
+    }
+}
+
+/**
+ * List outward customer challans that are not cancelled and not yet billed ("Delivered Not Billed").
+ */
+export async function getUnbilledChallans(): Promise<DeliveryChallan[]> {
+    const all = await getChallans();
+    return all.filter(
+        (ch) =>
+            ch.status !== 'cancelled' &&
+            ch.challan_type !== 'stock_transfer' &&
+            ch.challan_type !== 'sale_return' &&
+            !ch.invoice_id &&
+            ch.billed_status !== 'billed' &&
+            ch.billed_status !== 'not_applicable'
+    );
+}
+
+/**
+ * Convert an unbilled Delivery Challan into a GST Tax Invoice (1-tap, guarded against duplicates).
+ */
+export async function convertChallanToInvoice(
+    challanId: string
+): Promise<{ success: boolean; invoiceId?: string; invoiceNumber?: string; error?: string }> {
+    try {
+        const tenantEmail = getCurrentTenantEmail();
+        const ch = await getChallan(challanId);
+        if (!ch) throw new Error('Challan not found');
+        if (ch.status === 'cancelled') throw new Error('Cannot bill a cancelled challan');
+        if (ch.invoice_id || ch.billed_status === 'billed') {
+            return {
+                success: false,
+                invoiceId: ch.invoice_id,
+                error: 'This challan has already been converted to an invoice.',
+            };
+        }
+
+        const settings = await getStoreSettings();
+        const sellerState = settings.store_state_code || getStateCode(settings.store_gstin) || '27';
+        const buyerState = ch.consignee_state_code || getStateCode(ch.consignee_gstin || '') || sellerState;
+        const isInterState = sellerState !== buyerState;
+
+        const items = (ch.items || []).map((it, idx) => ({
+            variant_id: it.variant_id,
+            sr_no: idx + 1,
+            description: it.description,
+            hsn_code: it.hsn_code || '7113',
+            quantity: it.quantity,
+            unit: it.unit || 'PCS',
+            unit_price: it.unit_price,
+            discount_percent: 0,
+            discount_amount: 0,
+            taxable_amount: it.taxable_value,
+            gst_rate: it.gst_rate,
+            cgst_rate: isInterState ? 0 : it.gst_rate / 2,
+            cgst_amount: it.cgst_amount,
+            sgst_rate: isInterState ? 0 : it.gst_rate / 2,
+            sgst_amount: it.sgst_amount,
+            igst_rate: isInterState ? it.gst_rate : 0,
+            igst_amount: it.igst_amount,
+            cess_rate: 0,
+            cess_amount: 0,
+            total_amount: it.total,
+        }));
+
+        const totalTax = round2(ch.cgst_amount + ch.sgst_amount + ch.igst_amount);
+        const created = await createInvoice({
+            invoice_date: new Date().toISOString().split('T')[0],
+            invoice_type: 'regular',
+            seller_gstin: settings.store_gstin,
+            seller_name: settings.store_name,
+            seller_address: [settings.store_address, settings.store_city, settings.store_state].filter(Boolean).join(', '),
+            seller_state_code: sellerState,
+            buyer_name: ch.consignee_name,
+            buyer_gstin: ch.consignee_gstin || '',
+            buyer_phone: '',
+            buyer_email: '',
+            buyer_address: ch.consignee_address || '',
+            buyer_state_code: buyerState,
+            place_of_supply: ch.place_of_supply || buyerState,
+            customer_id: ch.consignee_id || undefined,
+            order_id: ch.sales_order_id || undefined,
+            taxable_value: ch.taxable_value,
+            cgst_amount: ch.cgst_amount,
+            sgst_amount: ch.sgst_amount,
+            igst_amount: ch.igst_amount,
+            cess_amount: 0,
+            total_tax: totalTax,
+            discount_amount: 0,
+            shipping_charges: 0,
+            grand_total: ch.total_value,
+            amount_in_words: '',
+            is_reverse_charge: false,
+            is_paid: false,
+            paid_amount: 0,
+            notes: `Billed from Delivery Challan ${ch.challan_number || challanId}`,
+            items,
+        });
+
+        await pb.collection('delivery_challans').update(challanId, {
+            invoice: created.id,
+            billed_status: 'billed',
+            account_email: tenantEmail,
+        });
+
+        toast.success(`Invoice ${created.invoice_number} created from Challan`);
+        return { success: true, invoiceId: created.id, invoiceNumber: created.invoice_number };
+    } catch (error) {
+        console.error('Error converting challan to invoice:', error);
+        toast.error(error instanceof Error ? error.message : 'Failed to convert challan to invoice');
+        return { success: false, error: error instanceof Error ? error.message : 'Conversion failed' };
     }
 }

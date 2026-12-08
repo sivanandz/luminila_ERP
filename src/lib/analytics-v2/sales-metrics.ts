@@ -280,15 +280,17 @@ export function aggregateCustomerSplit(currentTxs: UnifiedTx[], known: Set<strin
     for (const tx of currentTxs) {
         const key = tx.customerKey;
         if (!key) continue;
-        if (seen.has(key)) continue; // repeat transaction of an already-counted customer
-        seen.add(key);
-        if (known.has(key)) {
-            returningCustomers += 1;
-            returningRevenue += tx.revenue;
-        } else {
-            newCustomers += 1;
-            newRevenue += tx.revenue;
+        const isReturning = known.has(key);
+        // FIN-8: the customer is counted once (AN-05), but EVERY transaction's
+        // revenue belongs to their bucket — skipping the repeats dropped all
+        // 2nd+ order revenue from the split.
+        if (!seen.has(key)) {
+            seen.add(key);
+            if (isReturning) returningCustomers += 1;
+            else newCustomers += 1;
         }
+        if (isReturning) returningRevenue += tx.revenue;
+        else newRevenue += tx.revenue;
     }
 
     const totalCustomers = newCustomers + returningCustomers;

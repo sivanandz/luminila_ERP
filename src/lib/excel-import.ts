@@ -357,6 +357,27 @@ export async function persistDefaultTemplateToDatabase(pbClient = pb): Promise<v
 }
 
 /**
+ * INV-3: the template route requires the operator's bearer token, which a plain
+ * navigation (`window.open` / `location.assign`) never sends — it always got 401.
+ */
+export async function downloadInventoryTemplate(): Promise<void> {
+    const token = pb.authStore.token;
+    const res = await fetch(`/api/inventory/template?tenant=${encodeURIComponent(accountScopeEmail())}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error(`Template download failed (${res.status})`);
+    const url = URL.createObjectURL(await res.blob());
+    try {
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'luminila_inventory_import_template.xlsx';
+        link.click();
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+/**
  * Retrieves the template buffer from the database, or generates and caches it if missing.
  */
 export async function getTemplateBufferFromDatabase(pbClient = pb): Promise<Buffer> {

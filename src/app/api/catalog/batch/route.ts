@@ -51,7 +51,10 @@ export async function POST(req: NextRequest) {
                 authPb.authStore.save(token, null);
                 const refreshed = await authPb.collection('users').authRefresh();
                 isAuthorized = authPb.authStore.isValid;
-                verifiedEmail = (refreshed?.record?.email || authPb.authStore.record?.email || '').trim().toLowerCase();
+                // INV-4: a staff member acts on the tenant in `account_email`,
+                // not on their personal login address.
+                const staff = refreshed?.record || authPb.authStore.record;
+                verifiedEmail = String(staff?.account_email || staff?.email || '').trim().toLowerCase();
             } catch {
                 try {
                     authPb.authStore.save(token, null);
@@ -115,6 +118,9 @@ export async function POST(req: NextRequest) {
         }
 
         const safeTenantEmail = sanitizeFilter(tenantEmail);
+        // INV-7: a removal must also find products deactivated since they were
+        // published, or they stay live on Meta / the WhatsApp catalog.
+        const activeClause = action === 'DELETE' ? '' : 'is_active = true && ';
 
         // 2. Authenticate server PocketBase client via tenant registry or env credentials
         const client = await createTenantClient(tenantEmail);
@@ -126,7 +132,7 @@ export async function POST(req: NextRequest) {
         let products: BatchProductRow[] = [];
         if (all) {
             products = await client.collection('products').getFullList<BatchProductRow>({
-                filter: `is_active = true && account_email = "${safeTenantEmail}"`,
+                filter: `${activeClause}account_email = "${safeTenantEmail}"`,
                 sort: '-created'
             });
         } else if (Array.isArray(productIds) && productIds.length > 0) {
@@ -138,7 +144,7 @@ export async function POST(req: NextRequest) {
                 return NextResponse.json({ error: 'Invalid productIds array' }, { status: 400 });
             }
             products = await client.collection('products').getFullList<BatchProductRow>({
-                filter: `(${idClauses}) && is_active = true && account_email = "${safeTenantEmail}"`
+                filter: `(${idClauses}) && ${activeClause}account_email = "${safeTenantEmail}"`
             });
         } else {
             return NextResponse.json({
@@ -165,7 +171,7 @@ export async function POST(req: NextRequest) {
         };
         const productPids = products.map(p => `product = "${sanitizeFilter(p.id)}"`).join(' || ');
         const rawVariants = await client.collection('product_variants').getFullList<BatchVariantRow>({
-            filter: `(${productPids}) && product.is_active = true && account_email = "${safeTenantEmail}"`
+            filter: `(${productPids}) && ${action === 'DELETE' ? '' : 'product.is_active = true && '}account_email = "${safeTenantEmail}"`
         });
 
         const activeProductIds = new Set(products.filter(p => p.is_active !== false).map(p => p.id));

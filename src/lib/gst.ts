@@ -82,7 +82,28 @@ export const STATE_CODES: Record<string, string> = {
 };
 
 export function getStateCode(stateName: string): string {
-    return STATE_CODES[stateName] || '';
+    const raw = String(stateName || '').trim();
+    if (!raw) return '';
+    // SF-10: NCR pincodes resolve to "Haryana (NCR)"/"Uttar Pradesh (NCR)" and
+    // buyers type their own variants. Drop the qualifier, ignore case and map
+    // the usual aliases instead of failing the checkout with an empty code.
+    const cleaned = raw.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+    const key = cleaned.toLowerCase();
+    const canonical = Object.keys(STATE_CODES).find((name) => name.toLowerCase() === key);
+    if (canonical) return STATE_CODES[canonical];
+    const aliases: Record<string, string> = {
+        orissa: 'Odisha',
+        pondicherry: 'Puducherry',
+        uttaranchal: 'Uttarakhand',
+        'jammu & kashmir': 'Jammu and Kashmir',
+        'j&k': 'Jammu and Kashmir',
+        'nct of delhi': 'Delhi',
+        'new delhi': 'Delhi',
+        'dadra and nagar haveli': 'Dadra and Nagar Haveli and Daman and Diu',
+        'daman and diu': 'Dadra and Nagar Haveli and Daman and Diu',
+    };
+    const alias = aliases[key];
+    return alias ? STATE_CODES[alias] : '';
 }
 
 export function getStateName(stateCode: string): string {
@@ -330,6 +351,8 @@ export interface EWayBillDetails {
     vehicleNo?: string;
     vehicleType?: 'R' | 'O'; // Regular / Over Dimensional
     distance: number;
+    /** INV-GST-4: the destination pincode typed in the dialog overrides the document's. */
+    toPincode?: string | number;
 }
 
 /**
@@ -394,6 +417,9 @@ export interface EWayBillJSON {
     docType: string;
     docNo: string | undefined;
     docDate: string;
+    /** INV-GST-4: NIC requires the invoice value and transaction type. */
+    transactionType: number;
+    totInvValue: number;
     fromGstin: string;
     fromTrdName: string;
     fromAddr1: string;
@@ -486,7 +512,9 @@ export function generateEWayBillJSON(
     const toGstin = (isChallan ? document.consignee_gstin : document.buyer_gstin) || 'URP';
     const toAddr1 = (isChallan ? document.consignee_address : document.buyer_address) || '';
     const toPlace = (isChallan ? (document.consignee_city || document.place_of_supply) : (document.buyer_city || document.place_of_supply)) || '';
-    const toPincodeRaw = Number((isChallan ? (document.consignee_pincode || document.pincode) : (document.buyer_pincode || document.pincode)) || 0);
+    const toPincodeRaw = Number(ewbDetails.toPincode
+        || (isChallan ? (document.consignee_pincode || document.pincode) : (document.buyer_pincode || document.pincode))
+        || 0);
     // Never substitute a mock destination pincode: NIC rejects it and the
     // e-way bill would carry a false address (POS-15).
     if (!Number.isInteger(toPincodeRaw) || toPincodeRaw < 100000 || toPincodeRaw > 999999) {
@@ -533,6 +561,9 @@ export function generateEWayBillJSON(
     const totalCGST = document.cgst_amount || 0;
     const totalSGST = document.sgst_amount || 0;
     const totalIGST = document.igst_amount || 0;
+    // INV-GST-4: NIC's portal JSON requires the invoice value and the
+    // transaction type; omitting them made the import fail validation.
+    const totInvValue = roundToTwo(totalTaxable + totalCGST + totalSGST + totalIGST);
 
     return {
         supplyType,
@@ -540,6 +571,8 @@ export function generateEWayBillJSON(
         docType,
         docNo: docNumber,
         docDate,
+        transactionType: 1, // Regular
+        totInvValue,
         fromGstin: supplierGstin,
         fromTrdName: fromTradeName,
         fromAddr1,

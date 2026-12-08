@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useState, useRef } from "react";
-import { accountScopeEmail } from "@/lib/pocketbase";
 import {
     Dialog,
     DialogContent,
@@ -24,6 +23,7 @@ import { toast } from "sonner";
 import {
     parseInventoryImportFile,
     commitBulkInventoryImport,
+    downloadInventoryTemplate,
     ParsedImportResult,
 } from "@/lib/excel-import";
 
@@ -148,7 +148,7 @@ export function BulkInventoryImportModal({
     };
 
     const handleDownloadTemplate = () => {
-        window.open(`/api/inventory/template?tenant=${encodeURIComponent(accountScopeEmail())}`, "_blank");
+        downloadInventoryTemplate().catch((err) => toast.error(err instanceof Error ? err.message : "Template download failed"));
     };
 
     return (

@@ -58,6 +58,7 @@ import { getSellableVariants, resolveBarcodeProduct } from "@/lib/products";
 import { pb, getCurrentTenantEmail } from "@/lib/pocketbase";
 import { applyChannelStock, toStockDb } from "@/lib/channel-stock";
 import { calculateWholesalePrice } from "@/lib/imitation-jewelry-engine";
+import { getPriceLists, resolveCustomerUnitPrice, type PriceList } from "@/lib/uom-pricing";
 
 interface ProductVariant {
     id: string;
@@ -97,6 +98,9 @@ export default function CreateInvoicePage() {
     const [buyerAddress, setBuyerAddress] = useState("");
     const [buyerState, setBuyerState] = useState("");
     const [placeOfSupply, setPlaceOfSupply] = useState("");
+    const [buyerPriceLevel, setBuyerPriceLevel] = useState("");
+    const [priceLists, setPriceLists] = useState<PriceList[]>([]);
+    const [showFreeQty, setShowFreeQty] = useState(false);
 
     // Items
     const [items, setItems] = useState<Omit<InvoiceItem, "id" | "invoice_id">[]>([]);
@@ -125,7 +129,12 @@ export default function CreateInvoicePage() {
 
             // Load products for search
             try {
-                setProducts((await getSellableVariants()).map((v) => ({
+                const [vars, pls] = await Promise.all([
+                    getSellableVariants(),
+                    getPriceLists().catch(() => []),
+                ]);
+                setPriceLists(pls);
+                setProducts(vars.map((v) => ({
                     id: v.id,
                     variant_name: v.variant_name || '',
                     sku_suffix: v.sku_suffix || '',
@@ -401,6 +410,28 @@ export default function CreateInvoicePage() {
             // PG-6: >100% drove the taxable amount below zero.
             const pct = Number(value);
             item.discount_percent = Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0;
+        } else if (field === "actual_quantity") {
+            const actual = Number(value);
+            item.actual_quantity = Number.isFinite(actual) ? Math.max(item.quantity, actual) : item.quantity;
+            item.billed_quantity = item.quantity;
+        } else if (field === "unit") {
+            const nextUnit = String(value);
+            const matchedVar = products.find((p) => p.id === item.variant_id);
+            const prodMeta = matchedVar?.product as unknown as {
+                base_unit?: string;
+                alternate_unit?: string;
+                unit_conversion_factor?: number;
+                base_price?: number;
+            } | undefined;
+            const prevFactor = item.unit_factor || 1;
+            const newFactor = prodMeta?.alternate_unit && nextUnit.toLowerCase() === prodMeta.alternate_unit.toLowerCase()
+                ? Math.max(1, Number(prodMeta.unit_conversion_factor || 1))
+                : 1;
+            item.unit = nextUnit;
+            item.unit_factor = newFactor;
+            if (prevFactor !== newFactor) {
+                item.unit_price = Math.round(((item.unit_price || 0) / prevFactor) * newFactor * 100) / 100;
+            }
         }
 
         // Recalculate line totals
@@ -503,7 +534,7 @@ export default function CreateInvoicePage() {
                 cgst_amount: calculated.cgstAmount,
                 sgst_amount: calculated.sgstAmount,
                 igst_amount: calculated.igstAmount,
-                cess_amount: 0,
+                cess_amount: calculated.cessAmount,
                 total_tax: calculated.totalTax,
                 discount_amount: 0,
                 shipping_charges: 0,
@@ -541,7 +572,7 @@ export default function CreateInvoicePage() {
                             return {
                                 productId: pId || '',
                                 variantId: item.variant_id,
-                                quantity: Number(item.quantity) || 0,
+                                quantity: Math.max(Number(item.quantity) || 0, Number(item.actual_quantity ?? item.quantity) || 0) * Math.max(1, Number(item.unit_factor ?? 1) || 1),
                                 name: item.description,
                             };
                         })
@@ -659,6 +690,15 @@ export default function CreateInvoicePage() {
                                         ))}
                                     </SelectContent>
                                 </Select>
+                            </div>
+                            <div className="space-y-2">
+                                <Label>Customer Price Level (Optional)</Label>
+                                <Input
+                                    placeholder="e.g. WHOLESALE, VIP"
+                                    value={buyerPriceLevel}
+                                    onChange={(e) => setBuyerPriceLevel(e.target.value.toUpperCase())}
+                                    className="font-mono uppercase"
+                                />
                             </div>
                         </CardContent>
                     </Card>
@@ -806,6 +846,14 @@ export default function CreateInvoicePage() {
                                         </div>
                                     )}
                                 </div>
+                                <Button
+                                    type="button"
+                                    variant={showFreeQty ? "default" : "outline"}
+                                    size="sm"
+                                    onClick={() => setShowFreeQty((v) => !v)}
+                                >
+                                    Free / Actual Qty
+                                </Button>
                                 <Button variant="outline" size="sm" onClick={addBlankItem}>
                                     <Plus className="w-4 h-4 mr-2" />
                                     Add Custom Item
@@ -870,6 +918,62 @@ export default function CreateInvoicePage() {
                                                         onChange={(e) => updateItem(index, "quantity", e.target.value)}
                                                         className="h-8"
                                                     />
+                                                    {showFreeQty && (
+                                                        <div className="mt-1 flex items-center gap-1">
+                                                            <span className="text-[10px] text-muted-foreground">Actual:</span>
+                                                            <Input
+                                                                type="number"
+                                                                min={item.quantity}
+                                                                value={item.actual_quantity ?? item.quantity}
+                                                                onChange={(e) => updateItem(index, "actual_quantity", e.target.value)}
+                                                                className="h-6 w-14 text-[10px] px-1"
+                                                                title="Actual stock deducted (including free/scheme qty)"
+                                                            />
+                                                        </div>
+                                                    )}
+                                                    {(() => {
+                                                        const matchedVar = products.find((p) => p.id === item.variant_id);
+                                                        const prodMeta = matchedVar?.product as unknown as {
+                                                            base_unit?: string;
+                                                            alternate_unit?: string;
+                                                            category?: string;
+                                                            base_price?: number;
+                                                        } | undefined;
+                                                        const plRes = buyerPriceLevel.trim()
+                                                            ? resolveCustomerUnitPrice({
+                                                                fallbackPrice: (prodMeta?.base_price || item.unit_price || 0) + (matchedVar?.price_adjustment || 0),
+                                                                productId: matchedVar?.product?.id,
+                                                                variantId: item.variant_id,
+                                                                categoryId: prodMeta?.category,
+                                                                quantity: item.quantity,
+                                                                priceLevel: buyerPriceLevel,
+                                                                priceLists,
+                                                            })
+                                                            : null;
+                                                        return (
+                                                            <>
+                                                                {prodMeta?.alternate_unit && (
+                                                                    <select
+                                                                        value={item.unit || prodMeta.base_unit || "pcs"}
+                                                                        onChange={(e) => updateItem(index, "unit", e.target.value)}
+                                                                        className="mt-1 h-6 w-full rounded bg-muted border border-border text-[10px] px-1"
+                                                                    >
+                                                                        <option value={prodMeta.base_unit || "pcs"}>{prodMeta.base_unit || "pcs"}</option>
+                                                                        <option value={prodMeta.alternate_unit}>{prodMeta.alternate_unit}</option>
+                                                                    </select>
+                                                                )}
+                                                                {plRes?.matched && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => updateItem(index, "unit_price", plRes.unitPrice)}
+                                                                        className="mt-1 w-full rounded px-1.5 py-0.5 text-[10px] font-semibold bg-primary/15 text-primary border border-primary/30"
+                                                                    >
+                                                                        {plRes.appliedListName}: {formatINR(plRes.unitPrice)}
+                                                                    </button>
+                                                                )}
+                                                            </>
+                                                        );
+                                                    })()}
                                                     {item.stock_level !== undefined && (
                                                         <span className="text-[10px] text-muted-foreground block mt-0.5 whitespace-nowrap">
                                                             Max: {item.stock_level}

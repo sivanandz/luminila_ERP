@@ -3,7 +3,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createTenantClient } from '@/lib/pocketbase';
 import { isSingleAccountMode, SINGLE_ACCOUNT_EMAIL } from '@/lib/deployment-mode';
 import { normalizeBindingEmail } from '@/lib/storefront';
-import { resolveWppSecret } from '@/lib/whatsapp';
+import { getTenantWhatsAppSessionId, resolveWppSecret } from '@/lib/whatsapp';
+import { readTenantRegistry } from '@/lib/tenant-db-manager';
 import { setWhatsAppOptOut } from '@/lib/whatsapp-crm';
 
 /**
@@ -31,9 +32,20 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'phone is required' }, { status: 400 });
     }
 
-    const tenant = isSingleAccountMode()
+    let tenant = isSingleAccountMode()
         ? SINGLE_ACCOUNT_EMAIL
         : normalizeBindingEmail(body?.tenant);
+    if (!tenant && !isSingleAccountMode()) {
+        // WA-1: attribute the STOP to the tenant whose sidecar session reported
+        // it, so one store's STOP can never opt a customer out of another's.
+        const session = String(body?.session || '').trim();
+        if (session) {
+            const registry = readTenantRegistry();
+            const match = Object.keys(registry.tenants || {})
+                .find((email) => getTenantWhatsAppSessionId(email) === session);
+            tenant = match ? normalizeBindingEmail(match) : '';
+        }
+    }
     if (!tenant) {
         return NextResponse.json(
             { success: false, error: 'A tenant email is required in multi-account mode.' },

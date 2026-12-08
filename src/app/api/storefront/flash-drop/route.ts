@@ -42,6 +42,7 @@ import {
 } from "@/lib/razorpay-orders";
 import { getStateCode } from "@/lib/gst";
 import { getRazorpayConfig } from "@/lib/razorpay";
+import { pbBound } from "@/lib/analytics-v2/range";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -219,7 +220,7 @@ async function expireStale(
     try {
         const filter = tenantFilter(
             accountEmail,
-            `status = "active" && expires_at <= "${sanitizeFilter(nowIso)}"${
+            `status = "active" && expires_at <= "${sanitizeFilter(pbBound(nowIso))}"${
                 dropId ? ` && drop = "${sanitizeFilter(dropId)}"` : ""
             }`
         );
@@ -247,7 +248,7 @@ async function liveHoldCount(
         client
             .collection(RESERVATION_COLLECTION)
             .getList(1, 1, {
-                filter: tenantFilter(accountEmail, `${scope} && status = "active" && expires_at > "${sanitizeFilter(nowIso)}"`),
+                filter: tenantFilter(accountEmail, `${scope} && status = "active" && expires_at > "${sanitizeFilter(pbBound(nowIso))}"`),
             })
             .catch(() => ({ totalItems: 0 })),
         client
@@ -270,7 +271,7 @@ async function findLiveReservation(
         accountEmail,
         `drop = "${sanitizeFilter(dropId)}" && variant = "${sanitizeFilter(variantId)}" && phone ~ "${sanitizeFilter(
             phoneLast10(phone)
-        )}" && status = "active" && expires_at > "${sanitizeFilter(nowIso)}"`
+        )}" && status = "active" && expires_at > "${sanitizeFilter(pbBound(nowIso))}"`
     );
     return client.collection(RESERVATION_COLLECTION).getFirstListItem(filter).catch(() => null);
 }
@@ -534,11 +535,27 @@ async function handleReserve(
     // makes the hold fail closed under a race.
     const after = await liveHoldCount(client, accountEmail, record.id, item.variantId);
     if (after > item.allocatedStock) {
-        await client.collection(RESERVATION_COLLECTION).update(created.id, { status: "cancelled" }).catch(() => {});
-        return NextResponse.json(
-            { success: false, error: "Sorry! All flash drop stock is currently claimed or reserved." },
-            { status: 409, headers: CORS_HEADERS }
-        );
+        // WA-9: two simultaneous last-unit holds used to cancel themselves and
+        // the drop sold to nobody. The oldest holds keep the units; a later
+        // racer releases its slot.
+        const winners = await client
+            .collection(RESERVATION_COLLECTION)
+            .getList(1, Math.max(1, item.allocatedStock), {
+                filter: tenantFilter(
+                    accountEmail,
+                    `drop = "${sanitizeFilter(record.id)}" && variant = "${sanitizeFilter(item.variantId)}" && status = "active" && expires_at > "${sanitizeFilter(pbBound(new Date().toISOString()))}"`
+                ),
+                sort: "created",
+            })
+            .catch(() => null);
+        const keptIds = new Set((winners?.items || []).map((row) => String(row.id)));
+        if (!keptIds.has(created.id)) {
+            await client.collection(RESERVATION_COLLECTION).update(created.id, { status: "cancelled" }).catch(() => {});
+            return NextResponse.json(
+                { success: false, error: "Sorry! All flash drop stock is currently claimed or reserved." },
+                { status: 409, headers: CORS_HEADERS }
+            );
+        }
     }
 
     return NextResponse.json(

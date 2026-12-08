@@ -11,6 +11,8 @@ const QRCode = require('qrcode');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const net = require('net');
+const dns = require('dns').promises;
 const { execSync } = require('child_process');
 
 // Configuration
@@ -172,10 +174,9 @@ const io = new Server(server, {
     cors: { origin: corsOrigin, methods: ['GET', 'POST'] }
 });
 
-// Session-scoped event rooms (SIDE-14). A socket that names the sessions it
-// cares about only receives those sessions' events; a socket that names none
-// keeps the legacy all-sessions stream.
-const ALL_SESSIONS_ROOM = 'wpp:all';
+// Session-scoped event rooms (SIDE-14/WA-1). Every socket must name the
+// sessions it cares about; the old all-sessions stream leaked every tenant's
+// messages to any socket holding the shared sidecar token.
 const SESSION_ROOM_PREFIX = 'wpp:session:';
 const sessionRoom = (name) => `${SESSION_ROOM_PREFIX}${name}`;
 
@@ -183,7 +184,6 @@ function emitSessionEvent(names, event, data = {}) {
     for (const name of names) {
         const payload = { session: name, ...data };
         io.to(sessionRoom(name)).emit(event, payload);
-        io.to(ALL_SESSIONS_ROOM).emit(event, payload);
     }
 }
 
@@ -374,13 +374,19 @@ function isStopIntent(body) {
     return text === 'stop' || text.includes('opt out');
 }
 
-async function reportOptOut(from) {
+async function reportOptOut(from, sessionName) {
     if (!APP_INTERNAL_URL || !SECRET_KEY || !from) return;
     try {
         const res = await fetch(`${APP_INTERNAL_URL}/api/whatsapp/opt-out`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-sidecar-secret': SECRET_KEY },
-            body: JSON.stringify({ phone: from, ...(APP_TENANT_EMAIL ? { tenant: APP_TENANT_EMAIL } : {}) }),
+            // WA-1: name the session so a STOP is recorded for the tenant that
+            // received it, not for one global account.
+            body: JSON.stringify({
+                phone: from,
+                session: sessionName || undefined,
+                ...(APP_TENANT_EMAIL ? { tenant: APP_TENANT_EMAIL } : {}),
+            }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         console.log(`[sidecar] STOP reply from ${from} registered with the ERP`);
@@ -408,7 +414,7 @@ function attachClientListeners(names, client) {
         };
         emit('message', { message: payload });
         if (!message.fromMe && !message.isGroupMsg && isStopIntent(message.body)) {
-            reportOptOut(message.from);
+            reportOptOut(message.from, names[0]);
         }
     };
 
@@ -636,7 +642,12 @@ app.get('/api/:session/qrcode/image', async (req, res) => {
     }
 
     res.type('png');
-    const qrBuffer = Buffer.from(sessionData.qrCode.split(',')[1], 'base64');
+    // WA-10: a malformed QR payload used to throw inside the handler.
+    const qrBase64 = typeof sessionData.qrCode === 'string' ? sessionData.qrCode.split(',')[1] : '';
+    if (!qrBase64) {
+        return res.status(502).json({ success: false, error: 'QR code is not readable yet' });
+    }
+    const qrBuffer = Buffer.from(qrBase64, 'base64');
     res.send(qrBuffer);
 });
 
@@ -1024,8 +1035,9 @@ app.get('/api/:session/chats', async (req, res) => {
 
         res.json({ success: true, chats: enrichedChats });
     } catch (error) {
+        // WA-10: never echo the stack to the caller.
         console.error(`[${session}] Fetch chats Error:`, error);
-        res.status(500).json({ success: false, error: error.message, stack: error.stack });
+        res.status(500).json({ success: false, error: 'Failed to fetch chats' });
     }
 });
 
@@ -2765,18 +2777,18 @@ app.get('/api/:session/all-broadcast-list', async (req, res) => {
 
 // Socket.IO connection
 io.on('connection', (socket) => {
-    // Scope event delivery to the sessions the client asked for (SIDE-14).
-    // `auth.sessions` (array) or `auth.session` (string) opt in; without either
-    // the socket keeps the legacy all-sessions stream.
+    // WA-1: deliver only the sessions this client declared. A socket that
+    // declares none is closed instead of joining an all-sessions stream.
     const declared = socket.handshake.auth?.sessions ?? socket.handshake.auth?.session;
     const requested = (Array.isArray(declared) ? declared : [declared])
         .filter((name) => typeof name === 'string' && SESSION_NAME.test(name));
-    if (requested.length > 0) {
-        for (const name of requested) socket.join(sessionRoom(name));
-    } else {
-        socket.join(ALL_SESSIONS_ROOM);
+    if (requested.length === 0) {
+        console.warn('Client connected without a session scope; disconnecting:', socket.id);
+        socket.disconnect(true);
+        return;
     }
-    console.log('Client connected:', socket.id, requested.length ? `sessions=${requested.join(',')}` : 'all sessions');
+    for (const name of requested) socket.join(sessionRoom(name));
+    console.log('Client connected:', socket.id, `sessions=${requested.join(',')}`);
 
     socket.on('disconnect', () => {
         console.log('Client disconnected:', socket.id);
@@ -2800,6 +2812,35 @@ process.on('SIGINT', async () => {
 
 // --- Catalog / Product Management ---
 const zlib = require('zlib');
+
+// WA-5: the image resolver fetches caller-supplied URLs. Only public http(s)
+// hosts are allowed — loopback, private ranges and cloud metadata are not.
+function isPrivateIp(ip) {
+    if (net.isIPv4(ip)) {
+        const [a, b] = ip.split('.').map(Number);
+        return a === 0 || a === 10 || a === 127
+            || (a === 169 && b === 254)
+            || (a === 172 && b >= 16 && b <= 31)
+            || (a === 192 && b === 168)
+            || (a === 100 && b >= 64 && b <= 127);
+    }
+    const lower = String(ip).toLowerCase();
+    return lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd')
+        || lower.startsWith('fe80') || lower.startsWith('ff') || lower.startsWith('::ffff:127.');
+}
+
+const MAX_REMOTE_IMAGE_BYTES = 5 * 1024 * 1024;
+
+async function assertPublicImageUrl(raw) {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('unsupported protocol');
+    if (parsed.username || parsed.password) throw new Error('credentials in URL');
+    const records = await dns.lookup(parsed.hostname, { all: true, verbatim: true });
+    if (!records.length) throw new Error('unresolvable host');
+    for (const record of records) {
+        if (isPrivateIp(record.address)) throw new Error('private address');
+    }
+}
 
 let cachedFallbackPngDataUri = null;
 function generateFallbackProductPngDataUri() {
@@ -2889,14 +2930,18 @@ async function resolveCatalogImageBase64(imageInput) {
         }
         if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
             try {
+                await assertPublicImageUrl(trimmed);
                 const controller = new AbortController();
                 const timer = setTimeout(() => controller.abort(), 10000);
-                const resp = await fetch(trimmed, { signal: controller.signal });
+                const resp = await fetch(trimmed, { signal: controller.signal, redirect: 'error' });
                 clearTimeout(timer);
                 if (resp.ok) {
+                    const declared = Number(resp.headers.get('content-length') || 0);
+                    if (declared > MAX_REMOTE_IMAGE_BYTES) throw new Error('image too large');
                     const contentType = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
                     const arrayBuf = await resp.arrayBuffer();
                     const buf = Buffer.from(arrayBuf);
+                    if (buf.length > MAX_REMOTE_IMAGE_BYTES) throw new Error('image too large');
                     if (buf.length > 64) {
                         return `data:${contentType.startsWith('image/') ? contentType : 'image/jpeg'};base64,${buf.toString('base64')}`;
                     }

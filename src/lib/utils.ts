@@ -23,16 +23,31 @@ export function getBottomDockInset(gap = 8): number {
   return Math.max(gap, Math.round(vh - top) + gap);
 }
 
+// Reused deliberately: constructing an Intl formatter costs ~13µs, and these
+// run once per rendered price/date cell.
+const priceFormatter = new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 2,
+});
+const priceFormatterWithPaise = new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+const dateFormatter = new Intl.DateTimeFormat('en-IN', {
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric',
+});
+
 export function formatPrice(price: number): string {
   if (typeof price !== "number" || !Number.isFinite(price)) return "₹0";
   const rounded = Math.round((price + Number.EPSILON) * 100) / 100;
   const hasPaise = Math.abs(rounded - Math.trunc(rounded)) > 0.001;
-  return new Intl.NumberFormat("en-IN", {
-    style: "currency",
-    currency: "INR",
-    minimumFractionDigits: hasPaise ? 2 : 0,
-    maximumFractionDigits: 2,
-  }).format(rounded);
+  return (hasPaise ? priceFormatterWithPaise : priceFormatter).format(rounded);
 }
 
 export function formatDate(date?: string | Date | null): string {
@@ -40,11 +55,7 @@ export function formatDate(date?: string | Date | null): string {
   try {
     const d = typeof date === 'string' ? new Date(date) : date;
     if (!d || isNaN(d.getTime()) || d.getFullYear() <= 1971) return '-';
-    return d.toLocaleDateString('en-IN', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    });
+    return dateFormatter.format(d);
   } catch {
     return '-';
   }

@@ -34,6 +34,9 @@ export interface InvoiceItem {
     description: string;
     hsn_code: string;
     quantity: number;
+    actual_quantity?: number;
+    billed_quantity?: number;
+    unit_factor?: number;
     unit: string;
     unit_price: number;
     discount_percent: number;
@@ -232,6 +235,7 @@ export interface StoreSettings {
     bank_account_no: string;
     bank_ifsc: string;
     bank_branch: string;
+    upi_id?: string;
     invoice_prefix: string;
     invoice_terms: string;
     invoice_footer: string;
@@ -260,6 +264,7 @@ const REAL_STORE_DEFAULTS: StoreSettings = {
     bank_account_no: '',
     bank_ifsc: '',
     bank_branch: '',
+    upi_id: '',
     invoice_prefix: 'INV',
     invoice_terms: '',
     invoice_footer: 'Thank you for your business!',
@@ -323,6 +328,7 @@ export async function getStoreSettings(db: typeof pb = pb): Promise<StoreSetting
                     if (parsed.accountNumber) settings.bank_account_no = parsed.accountNumber;
                     if (parsed.ifsc) settings.bank_ifsc = parsed.ifsc;
                     if (parsed.branch) settings.bank_branch = parsed.branch;
+                    if (parsed.upiId) settings.upi_id = parsed.upiId;
                     if (parsed.invoiceFooter) settings.invoice_footer = parsed.invoiceFooter;
                     if (parsed.invoiceTerms) settings.invoice_terms = parsed.invoiceTerms;
                     if (parsed.companyLogo) {
@@ -365,6 +371,7 @@ export async function getStoreSettings(db: typeof pb = pb): Promise<StoreSetting
                     if (parsed.accountNumber) settings.bank_account_no = parsed.accountNumber;
                     if (parsed.ifsc) settings.bank_ifsc = parsed.ifsc;
                     if (parsed.branch) settings.bank_branch = parsed.branch;
+                    if (parsed.upiId) settings.upi_id = parsed.upiId;
                     if (parsed.invoiceFooter) settings.invoice_footer = parsed.invoiceFooter;
                     if (parsed.invoiceTerms) settings.invoice_terms = parsed.invoiceTerms;
                     if (parsed.companyLogo) {
@@ -667,6 +674,9 @@ export async function createInvoice(invoice: Omit<Invoice, 'id' | 'created_at' |
                 description: item.description,
                 hsn_code: item.hsn_code || '',
                 quantity: item.quantity,
+                actual_quantity: item.actual_quantity ?? item.quantity,
+                billed_quantity: item.billed_quantity ?? item.quantity,
+                unit_factor: item.unit_factor ?? 1,
                 unit: item.unit || 'PCS',
                 unit_price: item.unit_price,
                 discount: itemDiscount,
@@ -798,6 +808,9 @@ interface InvoiceItemRecord {
     sr_no: number;
     description: string;
     quantity: number;
+    actual_quantity?: number;
+    billed_quantity?: number;
+    unit_factor?: number;
     unit_price: number;
     unit?: string;
     hsn_code?: string;
@@ -946,6 +959,9 @@ export async function getInvoice(id: string): Promise<Invoice | null> {
                 description: item.description,
                 hsn_code: item.hsn_code || '',
                 quantity: item.quantity,
+                actual_quantity: item.actual_quantity ?? item.quantity,
+                billed_quantity: item.billed_quantity ?? item.quantity,
+                unit_factor: item.unit_factor ?? 1,
                 unit: item.unit || 'PCS',
                 unit_price: item.unit_price,
                 discount_percent: item.discount_percent || 0,
@@ -1216,6 +1232,21 @@ export async function markInvoicePaid(id: string, paidAmount?: number): Promise<
     // Nullish, not truthy: a zero-value invoice or a 100% discount is still a
     // real total. Clamp so a caller cannot record more paid than billed.
     const settled = Math.min(Math.max(0, paidAmount ?? total), total);
+    // INV-GST-8: setting paid_amount alone left no payment row, so AR, the
+    // payment history and every report that sums invoice_payments disagreed.
+    const alreadyPaid = Number((invoice as { paid_amount?: number }).paid_amount || 0);
+    const delta = Math.round((settled - alreadyPaid) * 100) / 100;
+    if (delta > 0) {
+        await pb.collection('invoice_payments').create({
+            account_email: getCurrentTenantEmail(),
+            invoice: id,
+            amount: delta,
+            payment_date: new Date().toISOString(),
+            payment_method: 'cash',
+            reference_number: `MARK-PAID-${id.slice(-6)}`,
+            notes: 'Marked paid from the invoice screen',
+        });
+    }
     await pb.collection('invoices').update(id, {
         status: 'paid',
         is_paid: true,
@@ -1232,6 +1263,9 @@ interface SaleItemRecord {
     id: string;
     variant?: string;
     quantity: number;
+    actual_quantity?: number;
+    billed_quantity?: number;
+    unit_factor?: number;
     unit_price: number;
     /** Rate captured at sale time. Missing on historical rows. */
     gst_rate?: number;
@@ -1335,6 +1369,9 @@ export async function createInvoiceFromSale(saleId: string): Promise<Invoice> {
             description: (product?.name || 'Product') + (variant?.variant_name ? ` - ${variant.variant_name}` : ''),
             hsn_code: line.hsnCode,
             quantity: item.quantity,
+            actual_quantity: item.actual_quantity ?? item.quantity,
+            billed_quantity: item.billed_quantity ?? item.quantity,
+            unit_factor: item.unit_factor ?? 1,
             unit: 'PCS',
             unit_price: item.unit_price,
             discount_percent: result.grossPaise > 0
@@ -1439,6 +1476,8 @@ export function calculateInvoiceTotals(
     cgstAmount: number;
     sgstAmount: number;
     igstAmount: number;
+    /** INV-GST-9: line-level cess was silently dropped from the header totals. */
+    cessAmount: number;
     totalTax: number;
     grandTotal: number;
 } {
@@ -1475,7 +1514,10 @@ export function calculateInvoiceTotals(
     const cgstAmount = round2(calculatedItems.reduce((sum, i) => sum + i.cgst_amount, 0));
     const sgstAmount = round2(calculatedItems.reduce((sum, i) => sum + i.sgst_amount, 0));
     const igstAmount = round2(calculatedItems.reduce((sum, i) => sum + i.igst_amount, 0));
-    const totalTax = round2(cgstAmount + sgstAmount + igstAmount);
+    const cessAmount = round2(
+        calculatedItems.reduce((sum, i) => sum + (Number((i as { cess_amount?: number }).cess_amount) || 0), 0)
+    );
+    const totalTax = round2(cgstAmount + sgstAmount + igstAmount + cessAmount);
     const grandTotal = round2(taxableValue + totalTax);
 
     return {
@@ -1484,6 +1526,7 @@ export function calculateInvoiceTotals(
         cgstAmount,
         sgstAmount,
         igstAmount,
+        cessAmount,
         totalTax,
         grandTotal,
     };

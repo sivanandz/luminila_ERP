@@ -4,7 +4,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { resolveTenantRuntime, type TenantRegistryLike } from '../lib/pocketbase';
+import type { SendOptions } from 'pocketbase';
+import { pb, resolveTenantRuntime, type TenantRegistryLike } from '../lib/pocketbase';
 
 let passed = 0;
 let failed = 0;
@@ -71,6 +72,28 @@ test('no registry and no environment resolves to the fallback URL and empty cred
 test('email lookup ignores case and surrounding spaces', () => {
     const runtime = resolveTenantRuntime('  OWNER@Example.com ', registry, {}, 'http://127.0.0.1:8091');
     assert.equal(runtime.url, 'http://127.0.0.1:8092');
+});
+
+test('a tenant session never sends account_email on an update, a superuser still may', () => {
+    const url = 'http://127.0.0.1:8091/api/collections/customers/records/r1';
+    const staff: SendOptions = { method: 'PATCH', body: { name: 'Renamed', account_email: 'owner@example.com' } };
+    const superuser: SendOptions = { method: 'PATCH', body: { name: 'Renamed', account_email: 'owner@example.com' } };
+
+    pb.authStore.save('token', { id: 'u1', collectionName: 'users', email: 'staff@example.com' } as never);
+    try {
+        pb.beforeSend?.(url, staff);
+        assert.equal('account_email' in (staff.body as object), false);
+    } finally {
+        pb.authStore.clear();
+    }
+
+    pb.authStore.save('token', { id: 's1', collectionName: '_superusers' } as never);
+    try {
+        pb.beforeSend?.(url, superuser);
+        assert.equal((superuser.body as { account_email?: string }).account_email, 'owner@example.com');
+    } finally {
+        pb.authStore.clear();
+    }
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -924,8 +924,9 @@ function MessageContent({ msg, onLoadMedia, onFindSimilar, chatMessages }: {
 export default function WhatsAppPage() {
     const { user } = useAuth();
     const tenantSessionId = React.useMemo(
-        () => getTenantWhatsAppSessionId(user?.id || user?.email),
-        [user?.id, user?.email]
+        // WA-3: the sidecar session is keyed by the tenant email, not the user id.
+        () => getTenantWhatsAppSessionId(getCurrentTenantEmail() !== "default" ? getCurrentTenantEmail() : user?.email),
+        [user?.email]
     );
 
     React.useEffect(() => {
@@ -1308,6 +1309,10 @@ export default function WhatsAppPage() {
 
     // Chat Selection
     useEffect(() => {
+        // WA-10: a slow load for the previous chat used to resolve after a fast
+        // switch and overwrite the new chat's transcript (and its stored chat
+        // record). Every await is followed by this guard.
+        let cancelled = false;
         const loadChatMessages = async () => {
             if (!selectedChat || sessionStatus !== "connected") {
                 setSelectedChatMessages([]);
@@ -1318,6 +1323,7 @@ export default function WhatsAppPage() {
             markChatAsReadLocally(selectedChat);
             try {
                 const msgs = await whatsappManager.getMessages(selectedChat, 50);
+                if (cancelled) return;
                 const parsed: Message[] = msgs.map((msg) => {
                     // Better name resolution fallback chain
                     const fromName = msg.sender?.pushname || msg.sender?.name ||
@@ -1352,6 +1358,7 @@ export default function WhatsAppPage() {
                 // CRM binding + persistence (spec §9 / §12.1)
                 const chatMeta = chats.find(c => c.id === selectedChat);
                 const ctx = await resolveContact(selectedChat, chatMeta?.name);
+                if (cancelled) return;
                 setContactType(ctx.type);
                 setContactVendor(ctx.vendor ? { id: ctx.vendor.id, name: ctx.vendor.company_name || ctx.vendor.name } : null);
                 setChatTypeMap(prev => ({ ...prev, [selectedChat]: ctx.type }));
@@ -1369,6 +1376,7 @@ export default function WhatsAppPage() {
                 chatRecordRef.current = stored?.id || null;
 
                 if (stored) {
+                    if (cancelled) return;
                     if (stored.labels) {
                         setChatLabelsMap(prev => ({ ...prev, [selectedChat]: Array.isArray(stored.labels) ? stored.labels : [] }));
                     }
@@ -1392,10 +1400,13 @@ export default function WhatsAppPage() {
             } catch (err) {
                 console.error("Failed to load messages:", err);
             } finally {
-                setLoadingMessages(false);
+                if (!cancelled) setLoadingMessages(false);
             }
         };
         loadChatMessages();
+        return () => {
+            cancelled = true;
+        };
         // eslint-disable-next-line react-hooks/exhaustive-deps -- chats is only read here for the current chat's display name; adding it would re-download messages, re-persist and re-mark chats read on every 10s poll refresh of the chat list
     }, [selectedChat, sessionStatus]);
 
@@ -1501,6 +1512,10 @@ export default function WhatsAppPage() {
     useEffect(() => {
         loadChatsRef.current = loadExistingChats;
     }, [loadExistingChats]);
+    // WA-7: one idempotency key per order ATTEMPT, not per cart. A purely
+    // deterministic chat+cart key made a repeat order of the same items resolve
+    // to the first order forever; a retry of the same submit still matches.
+    const chatOrderAttemptRef = React.useRef<Record<string, string>>({});
     const chatListRefreshTimerRef = React.useRef<number | null>(null);
 
     // --- Incoming WhatsApp calls (surfaced so they are never silent) ---
@@ -1523,6 +1538,16 @@ export default function WhatsAppPage() {
 
         let cancelled = false;
         let socket: Socket | null = null;
+        // WA-1: name the session this page owns. A socket without a scope is
+        // refused by the sidecar, and events are filtered again below.
+        const sessionForSocket = (() => {
+            const scope = getCurrentTenantEmail();
+            return getTenantWhatsAppSessionId(scope !== "default" ? scope : undefined);
+        })();
+        const onlyThisSession = <T extends { session?: string }>(handler: (payload: T) => void) => (payload: T) => {
+            if (payload && payload.session && payload.session !== sessionForSocket) return;
+            handler(payload);
+        };
 
         const handleAck = (payload: WppAckEvent) => {
             const id = normalizeMessageId(payload?.ack?.id);
@@ -1681,12 +1706,21 @@ export default function WhatsAppPage() {
             toast.info(`${call?.isVideo ? "Video" : "Voice"} call from ${peerJid.split("@")[0]}`);
         };
 
+        // WA-1: every listener is wrapped so a payload from another session is
+        // ignored even if the room filter ever regressed.
+        const sendAck = onlyThisSession(handleAck);
+        const sendRevoked = onlyThisSession(handleRevoked);
+        const sendEdit = onlyThisSession(handleEdit);
+        const sendReaction = onlyThisSession(handleReaction);
+        const sendMessage = onlyThisSession(handleIncomingMessage);
+        const sendCall = onlyThisSession(handleIncomingCall);
+
         void (async () => {
             try {
                 const { io } = await import('socket.io-client');
                 if (cancelled) return;
                 const client = io(getWhatsAppUrl(), {
-                    auth: { token },
+                    auth: { token, sessions: [sessionForSocket] },
                     transports: ['websocket'],
                     reconnectionDelay: 1000,
                     reconnectionDelayMax: 5000,
@@ -1695,12 +1729,12 @@ export default function WhatsAppPage() {
                 client.on('connect', () => setRealtimeConnected(true));
                 client.on('disconnect', () => setRealtimeConnected(false));
                 client.on('connect_error', () => setRealtimeConnected(false));
-                client.on('ack', handleAck);
-                client.on('message_revoked', handleRevoked);
-                client.on('message_edit', handleEdit);
-                client.on('message_reaction', handleReaction);
-                client.on('message', handleIncomingMessage);
-                client.on('incoming_call', handleIncomingCall);
+                client.on('ack', sendAck);
+                client.on('message_revoked', sendRevoked);
+                client.on('message_edit', sendEdit);
+                client.on('message_reaction', sendReaction);
+                client.on('message', sendMessage);
+                client.on('incoming_call', sendCall);
             } catch {
                 setRealtimeConnected(false);
             }
@@ -1716,12 +1750,12 @@ export default function WhatsAppPage() {
                 socket.off('connect');
                 socket.off('disconnect');
                 socket.off('connect_error');
-                socket.off('ack', handleAck);
-                socket.off('message_revoked', handleRevoked);
-                socket.off('message_edit', handleEdit);
-                socket.off('message_reaction', handleReaction);
-                socket.off('message', handleIncomingMessage);
-                socket.off('incoming_call', handleIncomingCall);
+                socket.off('ack', sendAck);
+                socket.off('message_revoked', sendRevoked);
+                socket.off('message_edit', sendEdit);
+                socket.off('message_reaction', sendReaction);
+                socket.off('message', sendMessage);
+                socket.off('incoming_call', sendCall);
                 socket.disconnect();
             }
         };
@@ -1924,14 +1958,17 @@ export default function WhatsAppPage() {
                 pincode = (window.prompt("Pincode:") || pincode).trim();
             }
 
-            // One stable key per chat+cart so a double-click or retry resolves to
-            // the same order instead of creating a duplicate (CO-12).
+            // One stable key per chat+cart+attempt so a double-click or retry
+            // resolves to the same order, while a later order of the same items
+            // is a new order.
+            const attempt = chatOrderAttemptRef.current[selectedChat]
+                || (chatOrderAttemptRef.current[selectedChat] = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`);
             let hash = 5381;
             const seed =
                 resolvedCart
                     .map((l) => `${l.id}x${l.quantity}x${l.variantId}`)
                     .sort()
-                    .join("|") + (customerPhone || "");
+                    .join("|") + (customerPhone || "") + attempt;
             for (let i = 0; i < seed.length; i++) hash = ((hash * 33) ^ seed.charCodeAt(i)) >>> 0;
             const idempotencyKey = `CHAT-${String(selectedChat).replace(/[^A-Za-z0-9]/g, "").slice(-12)}-${hash
                 .toString(16)
@@ -1960,6 +1997,7 @@ export default function WhatsAppPage() {
             toast.info("Order created — the confirmation is in the composer for you to review and send.");
 
             // 4. Reset & toast
+            delete chatOrderAttemptRef.current[selectedChat];
             setCart([]);
             setAddedToast(`Order ${sale.orderNumber} created successfully!`);
             setTimeout(() => setAddedToast(null), 3500);
@@ -2217,6 +2255,9 @@ _Your order will be confirmed and processed immediately upon successful payment.
                 phone,
                 address: customer?.address || '',
                 city: customer?.city || '',
+                // WA-10: the state decides the GST place of supply; omitting it
+                // broke invoicing for inter-state customers.
+                state: customer?.state || '',
                 pincode: customer?.pincode || '',
             },
             items
@@ -2835,68 +2876,72 @@ _Your order will be confirmed and processed immediately upon successful payment.
 
         setSendingAttachment(true);
         try {
-            const reader = new FileReader();
-            reader.onload = async () => {
-                const base64 = (reader.result as string).split(',')[1];
-                let success = false;
-                const isImage = attachmentFile.type.startsWith('image/');
-                const isVideo = attachmentFile.type.startsWith('video/');
-                const isAudio = attachmentFile.type.startsWith('audio/');
-                const contentType = isImage ? 'image' : isVideo ? 'video' : isAudio ? 'ptt' : 'document';
+            // WA-6: await the read. The old shape reset the busy state in
+            // `finally` before `onload` ran, so a queued upload was invisible and
+            // the same file could be sent twice.
+            const base64 = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result || "").split(',')[1] || "");
+                reader.onerror = () => reject(reader.error || new Error("Could not read the attachment"));
+                reader.readAsDataURL(attachmentFile);
+            });
+            let success = false;
+            const isImage = attachmentFile.type.startsWith('image/');
+            const isVideo = attachmentFile.type.startsWith('video/');
+            const isAudio = attachmentFile.type.startsWith('audio/');
+            const contentType = isImage ? 'image' : isVideo ? 'video' : isAudio ? 'ptt' : 'document';
 
-                if (isImage) {
-                    success = await whatsappManager.sendImage(
-                        selectedChat,
-                        base64,
-                        replyText || undefined,
-                        attachmentFile.name
-                    );
-                } else if (isVideo) {
-                    // Native video bubble, not a document chip
-                    success = await whatsappManager.sendVideo(
-                        selectedChat,
-                        base64,
-                        attachmentFile.name,
-                        replyText || undefined
-                    );
-                } else if (isAudio) {
-                    // Audio attachments also go through send-audio so they keep
-                    // a playable audio bubble rather than becoming documents.
-                    success = await whatsappManager.sendAudio(selectedChat, base64, {
-                        ptt: false,
-                        filename: attachmentFile.name,
-                        mimetype: attachmentFile.type
-                    });
-                } else {
-                    success = await whatsappManager.sendFile(
-                        selectedChat,
-                        base64,
-                        attachmentFile.name,
-                        replyText || undefined
-                    );
-                }
+            if (isImage) {
+                success = await whatsappManager.sendImage(
+                    selectedChat,
+                    base64,
+                    replyText || undefined,
+                    attachmentFile.name
+                );
+            } else if (isVideo) {
+                // Native video bubble, not a document chip
+                success = await whatsappManager.sendVideo(
+                    selectedChat,
+                    base64,
+                    attachmentFile.name,
+                    replyText || undefined
+                );
+            } else if (isAudio) {
+                // Audio attachments also go through send-audio so they keep
+                // a playable audio bubble rather than becoming documents.
+                success = await whatsappManager.sendAudio(selectedChat, base64, {
+                    ptt: false,
+                    filename: attachmentFile.name,
+                    mimetype: attachmentFile.type
+                });
+            } else {
+                success = await whatsappManager.sendFile(
+                    selectedChat,
+                    base64,
+                    attachmentFile.name,
+                    replyText || undefined
+                );
+            }
 
-                if (success) {
-                    // Add to local messages
-                    setSelectedChatMessages(prev => [...prev, {
-                        id: `sent-${Date.now()}`,
-                        from: "me",
-                        fromName: "You",
-                        body: replyText || `[${contentType === 'ptt' ? 'Audio' : contentType.charAt(0).toUpperCase() + contentType.slice(1)}] ${attachmentFile.name}`,
-                        timestamp: new Date(),
-                        isOrder: false,
-                        fromMe: true, ack: 1,
-                        type: contentType,
-                        mediaUrl: attachmentPreview || ''
-                    }]);
+            if (success) {
+                // Add to local messages
+                setSelectedChatMessages(prev => [...prev, {
+                    id: `sent-${Date.now()}`,
+                    from: "me",
+                    fromName: "You",
+                    body: replyText || `[${contentType === 'ptt' ? 'Audio' : contentType.charAt(0).toUpperCase() + contentType.slice(1)}] ${attachmentFile.name}`,
+                    timestamp: new Date(),
+                    isOrder: false,
+                    fromMe: true, ack: 1,
+                    type: contentType,
+                    mediaUrl: attachmentPreview || ''
+                }]);
 
-                    // Clear state
-                    setAttachmentFile(null);
-                    setAttachmentPreview(null);
-                    setReplyText("");
-                }
-            };
-            reader.readAsDataURL(attachmentFile);
+                // Clear state
+                setAttachmentFile(null);
+                setAttachmentPreview(null);
+                setReplyText("");
+            }
         } catch (err) {
             console.error("Failed to send attachment:", err);
         } finally {
@@ -2915,6 +2960,9 @@ _Your order will be confirmed and processed immediately upon successful payment.
     // we ask for it first and fall back to webm/Opus, keeping whichever codec we
     // actually got so the sidecar can declare the right mimetype.
     const recordingMimeRef = React.useRef<string>('audio/webm;codecs=opus');
+    // WA-6: a cancelled recording must not be uploaded — `onstop` still fires
+    // when the tracks are stopped, and it used to send the clip anyway.
+    const discardRecordingRef = React.useRef(false);
 
     const pickRecordingMime = (): string => {
         if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) {
@@ -2942,6 +2990,13 @@ _Your order will be confirmed and processed immediately upon successful payment.
             };
 
             mediaRecorder.onstop = async () => {
+                // Stop all tracks first; a cancelled clip is dropped here.
+                stream.getTracks().forEach(track => track.stop());
+                if (discardRecordingRef.current) {
+                    discardRecordingRef.current = false;
+                    audioChunksRef.current = [];
+                    return;
+                }
                 const mime = recordingMimeRef.current;
                 const isOgg = mime.includes('ogg');
                 const audioBlob = new Blob(audioChunksRef.current, { type: mime });
@@ -2972,9 +3027,6 @@ _Your order will be confirmed and processed immediately upon successful payment.
                     }
                 };
                 reader.readAsDataURL(audioBlob);
-
-                // Stop all tracks
-                stream.getTracks().forEach(track => track.stop());
             };
 
             mediaRecorder.start();
@@ -3005,7 +3057,14 @@ _Your order will be confirmed and processed immediately upon successful payment.
 
     const cancelRecording = () => {
         if (mediaRecorderRef.current && isRecording) {
-            mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop());
+            discardRecordingRef.current = true;
+            // Stop the recorder itself (which also releases the tracks via
+            // `onstop`), so nothing is uploaded.
+            try {
+                mediaRecorderRef.current.stop();
+            } catch {
+                mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop());
+            }
             setIsRecording(false);
             setRecordingDuration(0);
             if (recordingIntervalRef.current) {

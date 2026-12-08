@@ -437,6 +437,20 @@ export async function earnPoints(
 
         if (pointsToEarn <= 0) return { pointsEarned: 0, newBalance: account.current_balance };
 
+        // POS-4: a redelivered webhook must not award the same order twice. The
+        // ledger row is the idempotency key.
+        if (referenceId) {
+            const already = await db
+                .collection('loyalty_transactions')
+                .getFirstListItem(
+                    `account = "${sanitizeFilter(account.id)}" && type = "earn" && reference_type = "${sanitizeFilter(referenceType)}" && reference_id = "${sanitizeFilter(referenceId)}"`
+                )
+                .catch(() => null);
+            if (already) {
+                return { pointsEarned: 0, newBalance: account.current_balance };
+            }
+        }
+
         try {
             // Update account atomically
             const updated = await db.collection('loyalty_accounts').update<LoyaltyAccount>(account.id, {
@@ -509,6 +523,19 @@ export async function redeemPoints(
             const maxRedeemable = await calculateMaxRedeemablePoints(billAmount, account.current_balance);
             if (pointsToRedeem > maxRedeemable) {
                 throw new Error(`At most ${maxRedeemable} points can be redeemed on this bill`);
+            }
+        }
+
+        // POS-4/POS-11: a retried sale must not redeem the same reference twice.
+        if (referenceId) {
+            const already = await db
+                .collection('loyalty_transactions')
+                .getFirstListItem(
+                    `account = "${sanitizeFilter(account.id)}" && type = "redeem" && reference_type = "${sanitizeFilter(referenceType)}" && reference_id = "${sanitizeFilter(referenceId)}"`
+                )
+                .catch(() => null);
+            if (already) {
+                return { redeemed: false, valueApplied: 0, newBalance: account.current_balance };
             }
         }
 

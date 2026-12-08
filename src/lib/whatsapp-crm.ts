@@ -966,9 +966,19 @@ export async function ingestVendorProduct(input: {
             console.warn('[whatsapp-crm] draft GRN creation failed:', err);
             // Fallback: if GRN failed, ensure variant has stock recorded.
             // Let a failed fallback reach the caller instead of reporting success
-            // with zero stock and no ledger row.
+            // with zero stock and no ledger row. WA-10: the stock and the ledger
+            // row must land together — this set stock without a movement.
             await pb.collection('product_variants').update(variant.id, {
                 stock_level: Math.max(0, input.quantity),
+            });
+            await pb.collection('stock_movements').create({
+                variant: variant.id,
+                movement_type: 'purchase',
+                quantity: input.quantity,
+                reference_id: product.id,
+                source: 'vendor_whatsapp',
+                notes: `Vendor WhatsApp ingestion (GRN fallback)${input.weightGrams ? ` (${input.weightGrams}g)` : ''}`,
+                account_email: tenantScopeEmail(),
             });
         }
     }

@@ -7,10 +7,12 @@ import { Markdown } from './Markdown';
 import { ToolResultCard, riskLabel } from './ToolActivity';
 import type { AiConversationMessage } from '@/lib/ai/types';
 
+const timeFormatter = new Intl.DateTimeFormat('en-IN', { hour: '2-digit', minute: '2-digit' });
+
 function formatTime(iso?: string): string {
     if (!iso) return '';
     try {
-        return new Intl.DateTimeFormat('en-IN', { hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
+        return timeFormatter.format(new Date(iso));
     } catch {
         return '';
     }

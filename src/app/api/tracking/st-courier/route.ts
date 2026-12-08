@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { fetchStCourierLiveTracking, isValidStCourierAwb } from "@/lib/logistics-engine";
 import { FixedWindowRateLimiter, clientKeyFromHeaders } from "@/lib/rate-limit";
 
-// Public, unauthenticated scraping proxy: cap it per client address.
+// Public, unauthenticated scraping proxy: cap it per client address, or for
+// everyone at once when no trusted proxy supplies one (SYS-4).
 const trackingLimiter = new FixedWindowRateLimiter({ max: 30, windowMs: 60_000 });
 
 export async function GET(request: NextRequest) {
@@ -11,7 +12,7 @@ export async function GET(request: NextRequest) {
     const format = searchParams.get("format");
     const isJson = format === "json" || request.headers.get("accept")?.includes("application/json");
 
-    const limit = trackingLimiter.check(clientKeyFromHeaders(request.headers));
+    const limit = trackingLimiter.check(clientKeyFromHeaders(request.headers, "all"));
     if (!limit.allowed) {
         const retryAfter = Math.ceil(limit.retryAfterMs / 1000).toString();
         if (isJson) {

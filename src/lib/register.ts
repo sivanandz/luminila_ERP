@@ -4,6 +4,7 @@
  */
 
 import { accountScopeEmail, pb, sanitizeFilter } from './pocketbase';
+import { pbBound } from './analytics-v2/range';
 import { enqueueTask } from './concurrency';
 import { normalizeDateBounds } from './utils';
 import { ClientResponseError } from 'pocketbase';
@@ -102,6 +103,9 @@ export async function openShift(
             user: userId,
             terminal_id: terminalId,
             opening_balance: openingBalance,
+            // POS-9: the drawer ledger increments this field, so it must start
+            // at the opening float; otherwise every Z-report is short by it.
+            expected_balance: openingBalance,
             opened_at: new Date().toISOString(),
             status: 'open',
             notes,
@@ -620,7 +624,7 @@ export async function saveParkedCartsCloud<T = unknown>(carts: T[]): Promise<voi
 export async function getTodayShift(userId: string): Promise<CashRegisterShift | null> {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    const todayStr = today.toISOString();
+    const todayStr = pbBound(today.toISOString());
 
     try {
         const record = await pb.collection('cash_register_shifts').getFirstListItem<CashRegisterShift>(

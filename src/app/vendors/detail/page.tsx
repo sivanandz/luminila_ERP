@@ -50,6 +50,9 @@ import {
 } from "@/lib/vendors";
 import { formatINR } from "@/lib/gst";
 import { listVariantsWithProduct } from "@/lib/products";
+import { getVendorFinancialLedger, type PartyLedgerSummary } from "@/lib/party-ledger";
+import { getStoreSettings, type StoreSettings } from "@/lib/invoice";
+import { PartyFinancialLedgerPanel } from "@/components/common/PartyFinancialLedgerPanel";
 
 interface ProductVariant {
     id: string;
@@ -105,10 +108,15 @@ function VendorDetailContent() {
         address: '',
         gstin: '',
         pan: '',
+        state_code: '',
+        opening_balance: '0',
         payment_terms: '',
         notes: ''
     });
     const [saving, setSaving] = useState(false);
+    const [vendorLedger, setVendorLedger] = useState<PartyLedgerSummary | null>(null);
+    const [loadingLedger, setLoadingLedger] = useState(false);
+    const [storeSettings, setStoreSettings] = useState<StoreSettings | null>(null);
 
     const fetchVendor = useCallback(async () => {
         if (!vendorId) return;
@@ -116,6 +124,16 @@ function VendorDetailContent() {
         const data = await getVendor(vendorId);
         setVendor(data);
         setLoading(false);
+        if (data) {
+            setLoadingLedger(true);
+            Promise.all([
+                getVendorFinancialLedger(data.id).catch(() => null),
+                getStoreSettings().catch(() => null),
+            ]).then(([led, st]) => {
+                setVendorLedger(led);
+                setStoreSettings(st);
+            }).finally(() => setLoadingLedger(false));
+        }
     }, [vendorId]);
 
     const fetchProducts = useCallback(async () => {
@@ -196,6 +214,8 @@ function VendorDetailContent() {
             address: vendor.address || '',
             gstin: vendor.gstin || '',
             pan: vendor.pan || '',
+            state_code: vendor.state_code || '',
+            opening_balance: String(vendor.opening_balance ?? 0),
             payment_terms: vendor.payment_terms || '',
             notes: vendor.notes || ''
         });
@@ -217,6 +237,8 @@ function VendorDetailContent() {
                 address: editForm.address.trim() || null,
                 gstin: editForm.gstin.trim() || undefined,
                 pan: editForm.pan.trim() || undefined,
+                state_code: editForm.state_code.trim() || undefined,
+                opening_balance: Number(editForm.opening_balance) || 0,
                 payment_terms: editForm.payment_terms.trim() || undefined,
                 notes: editForm.notes.trim() || undefined
             });
@@ -421,6 +443,17 @@ function VendorDetailContent() {
                                 )}
                             </CardContent>
                         </Card>
+
+                        <div className="lg:col-span-3">
+                            <PartyFinancialLedgerPanel
+                                partyName={vendor.name}
+                                partyPhone={vendor.phone}
+                                partyGstin={vendor.gstin}
+                                ledger={vendorLedger}
+                                loading={loadingLedger}
+                                storeSettings={storeSettings}
+                            />
+                        </div>
                     </div>
                 </div>
             </div>
@@ -581,6 +614,26 @@ function VendorDetailContent() {
                                     onChange={(e) => setEditForm(f => ({ ...f, pan: e.target.value.toUpperCase() }))}
                                     placeholder="AAAAA0000A"
                                     maxLength={10}
+                                />
+                            </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-4">
+                            <div className="space-y-2">
+                                <Label>State Code (GST)</Label>
+                                <Input
+                                    value={editForm.state_code}
+                                    onChange={(e) => setEditForm(f => ({ ...f, state_code: e.target.value }))}
+                                    placeholder="e.g., 27"
+                                    maxLength={2}
+                                />
+                            </div>
+                            <div className="space-y-2">
+                                <Label>Opening Balance (₹ Cr)</Label>
+                                <Input
+                                    type="number"
+                                    value={editForm.opening_balance}
+                                    onChange={(e) => setEditForm(f => ({ ...f, opening_balance: e.target.value }))}
                                 />
                             </div>
                         </div>

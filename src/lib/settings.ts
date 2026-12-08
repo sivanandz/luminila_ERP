@@ -21,6 +21,7 @@ export interface StoreSettings {
     accountNumber: string;
     ifsc: string;
     branch: string;
+    upiId?: string;
     invoiceFooter: string;
     isGstRegistered?: boolean;
     // Integrations
@@ -59,6 +60,7 @@ export function getDefaultStoreSettings(userName?: string, userEmail?: string): 
         accountNumber: "",
         ifsc: "",
         branch: "",
+        upiId: "",
         invoiceFooter: "Thank you for your business!",
         isGstRegistered: true,
         shopifyStore: "",

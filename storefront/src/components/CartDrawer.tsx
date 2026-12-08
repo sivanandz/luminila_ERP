@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCart } from "@/context/CartContext";
+import { useCart, cartLineUnitPrice } from "@/context/CartContext";
 import { cartLineKey } from "@/lib/pocketbase";
 import { useNiththigalContent } from "@/lib/niththigal-content";
 import { NtModal } from "./niththigal/NtModal";
@@ -166,7 +166,7 @@ export function CartDrawer() {
                                                 +
                                             </button>
                                         </div>
-                                        <strong>{money(item.product.website_price * item.quantity)}</strong>
+                                        <strong>{money(cartLineUnitPrice(item) * item.quantity)}</strong>
                                     </div>
                                 </div>
                             </div>

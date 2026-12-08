@@ -25,9 +25,10 @@ import {
 } from '@/lib/channel-orders';
 import { adjustPoints, calculatePointsToEarn } from '@/lib/loyalty';
 import { dayKey } from '@/lib/analytics-v2/range';
+import { generateChallanFromOrder } from '@/lib/challan';
 
 export type OrderStatus = 'draft' | 'sent' | 'confirmed' | 'shipped' | 'delivered' | 'cancelled' | 'invoiced';
-export type OrderType = 'estimate' | 'sales_order';
+export type OrderType = 'estimate' | 'proforma' | 'sales_order';
 
 export interface OrderItemInput {
     product_id: string; // Product ID
@@ -109,7 +110,7 @@ interface SalesOrderItemRecord {
 export async function generateOrderNumber(orderType: OrderType = 'sales_order'): Promise<string> {
     const today = new Date();
     const yymm = `${today.getFullYear().toString().slice(-2)}${(today.getMonth() + 1).toString().padStart(2, '0')}`;
-    const prefix = orderType === 'estimate' ? 'EST' : 'SO';
+    const prefix = orderType === 'estimate' ? 'EST' : orderType === 'proforma' ? 'PI' : 'SO';
     const seqName = `${prefix.toLowerCase()}_${yymm}`;
 
     return getNextSequenceNumber({
@@ -469,6 +470,149 @@ export async function convertEstimateToOrder(estimateId: string) {
         toast.error('Failed to convert estimate');
         return false;
     }
+}
+
+/**
+ * Convert a Quotation/Estimate into a Proforma Invoice (no stock deduction).
+ */
+export async function convertEstimateToProforma(
+    estimateId: string
+): Promise<{ success: boolean; proformaId?: string; orderNumber?: string }> {
+    try {
+        const tenantEmail = accountScopeEmail();
+        const estimate = await pb.collection('sales_orders').getOne<SalesOrderRecord & { account_email?: string }>(estimateId);
+        if (tenantEmail && estimate.account_email && estimate.account_email !== tenantEmail) {
+            throw new Error('Order does not belong to this store.');
+        }
+        if (estimate.order_type !== 'estimate') {
+            throw new Error('Only estimates can be converted to a Proforma Invoice.');
+        }
+
+        const items = await pb.collection('sales_order_items').getFullList<SalesOrderItemRow & { account_email?: string }>({
+            filter: `order="${sanitizeFilter(estimateId)}"${tenantEmail ? ` && account_email="${sanitizeFilter(tenantEmail)}"` : ''}`,
+        });
+
+        const proformaNumber = await generateOrderNumber('proforma');
+        const created = await pb.collection('sales_orders').create({
+            account_email: tenantEmail,
+            order_number: proformaNumber,
+            order_type: 'proforma',
+            converted_from_id: estimateId,
+            customer: estimate.customer || '',
+            customer_name: estimate.customer_name || '',
+            customer_phone: estimate.customer_phone || '',
+            customer_email: estimate.customer_email || '',
+            billing_address: estimate.billing_address || '',
+            shipping_address: estimate.shipping_address || '',
+            order_date: new Date().toISOString().split('T')[0],
+            valid_until: estimate.valid_until || '',
+            status: 'sent',
+            subtotal: estimate.subtotal || 0,
+            tax_total: estimate.tax_total || 0,
+            discount_total: estimate.discount_total || 0,
+            shipping_charges: estimate.shipping_charges || 0,
+            total: estimate.total || 0,
+            notes: estimate.notes || `Proforma from ${estimate.order_number}`,
+            internal_notes: estimate.internal_notes || '',
+        });
+
+        for (const item of items) {
+            await pb.collection('sales_order_items').create({
+                account_email: tenantEmail,
+                order: created.id,
+                product: item.product || '',
+                variant: item.variant || '',
+                description: item.description || '',
+                quantity: item.quantity,
+                actual_quantity: item.actual_quantity ?? item.quantity,
+                billed_quantity: item.billed_quantity ?? item.quantity,
+                unit_factor: item.unit_factor ?? 1,
+                unit_price: item.unit_price,
+                unit_cost: item.unit_cost ?? null,
+                tax_rate: item.tax_rate || 0,
+                discount_amount: item.discount_amount || 0,
+                total: item.total,
+            });
+        }
+
+        if (estimate.status === 'draft') {
+            await pb.collection('sales_orders').update(estimateId, { status: 'sent' }).catch(() => {});
+        }
+
+        toast.success(`Proforma Invoice ${proformaNumber} created`);
+        return { success: true, proformaId: created.id, orderNumber: proformaNumber };
+    } catch (error) {
+        console.error('Error converting estimate to proforma:', error);
+        toast.error(error instanceof Error ? error.message : 'Failed to convert to Proforma');
+        return { success: false };
+    }
+}
+
+/**
+ * Convert a Proforma Invoice into a Confirmed Sales Order and reserve stock.
+ */
+export async function convertProformaToOrder(proformaId: string): Promise<boolean> {
+    try {
+        const tenantEmail = accountScopeEmail();
+        const proforma = await pb.collection('sales_orders').getOne<SalesOrderRecord & { account_email?: string }>(proformaId);
+        if (tenantEmail && proforma.account_email && proforma.account_email !== tenantEmail) {
+            throw new Error('Order does not belong to this store.');
+        }
+        if (proforma.order_type !== 'proforma') {
+            throw new Error('Only proforma invoices can be converted to a Sales Order.');
+        }
+
+        await pb.collection('sales_orders').update(proformaId, {
+            order_type: 'sales_order',
+            status: 'confirmed',
+            order_date: new Date().toISOString(),
+        });
+
+        try {
+            await deductStockForConfirmedOrder(proformaId, proforma.order_number || proformaId, tenantEmail);
+        } catch (stockErr) {
+            await pb.collection('sales_orders').update(proformaId, {
+                order_type: 'proforma',
+                status: proforma.status || 'sent',
+                order_date: proforma.order_date || new Date().toISOString(),
+            }).catch(() => {});
+            throw stockErr;
+        }
+
+        toast.success('Proforma converted to Confirmed Sales Order');
+        return true;
+    } catch (error) {
+        console.error('Error converting proforma:', error);
+        toast.error(error instanceof Error ? error.message : 'Failed to convert proforma');
+        return false;
+    }
+}
+
+/**
+ * Create a Delivery Challan from a Sales Order (1-tap conversion, guarded against duplicates).
+ */
+export async function convertOrderToChallan(
+    orderId: string
+): Promise<{ success: boolean; challanId?: string; challanNumber?: string; error?: string }> {
+    const tenantEmail = accountScopeEmail();
+    const order = await pb.collection('sales_orders').getOne<SalesOrderRecord & { account_email?: string }>(orderId);
+    if (tenantEmail && order.account_email && order.account_email !== tenantEmail) {
+        throw new Error('Order does not belong to this store.');
+    }
+    if (order.converted_to_challan_id) {
+        return {
+            success: false,
+            challanId: order.converted_to_challan_id,
+            error: 'A Delivery Challan has already been created for this order.',
+        };
+    }
+    const res = await generateChallanFromOrder(orderId, 'approval');
+    if (res.success && res.challanId) {
+        await pb.collection('sales_orders').update(orderId, {
+            converted_to_challan_id: res.challanId,
+        }).catch(() => {});
+    }
+    return res;
 }
 
 /** True only when a PocketBase read failed because nothing matched. */

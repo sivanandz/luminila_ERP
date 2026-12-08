@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { generateAndSaveOtp, releaseOtpAttempt } from "@/lib/otp-store";
 import { sendMessage, getTenantWhatsAppSessionId } from "@/lib/whatsapp";
 import { getStorefrontBinding, resolvePublicStorefrontTenant } from "@/lib/storefront";
-import { FixedWindowRateLimiter, checkPublicRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
+import { FixedWindowRateLimiter, checkPublicRateLimit, clientKeyFromHeaders, rateLimitHeaders } from "@/lib/rate-limit";
 
 const CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -14,7 +14,8 @@ const CORS_HEADERS = {
  * Per-address throttle. The phone-number limits in the OTP store stop one
  * number being spammed, but not one client rotating numbers or probing the
  * endpoint (A-13). In-memory is adequate here: a restart only resets the
- * window, and the per-phone daily cap still applies.
+ * window, and the per-phone daily cap still applies. Without a trusted proxy
+ * every caller shares one bucket (SYS-4), which is what bounds the flood.
  */
 const otpRateLimiter = new FixedWindowRateLimiter({
     max: 20,
@@ -27,7 +28,7 @@ export async function OPTIONS() {
 
 export async function POST(req: Request) {
     try {
-        const rateCheck = checkPublicRateLimit(req, otpRateLimiter);
+        const rateCheck = checkPublicRateLimit(req, otpRateLimiter, clientKeyFromHeaders(req.headers, "otp"));
         if (!rateCheck.allowed) {
             return NextResponse.json(
                 { success: false, error: "Too many verification requests. Please try again later." },

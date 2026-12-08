@@ -34,11 +34,14 @@ const STORAGE_TOKEN_KEY = "luminila_storefront_token";
 
 function isTokenExpired(jwt: string): boolean {
     try {
-        const payloadBase64 = jwt.split('.')[1];
+        // SF-2: the token is `<base64url payload>.<hmac>` and its `exp` is epoch
+        // milliseconds. Reading part [1] decoded the signature, which made every
+        // reload look like an expired session and wiped the stored login.
+        const payloadBase64 = jwt.split(".")[0];
         if (!payloadBase64) return true;
-        const json = atob(payloadBase64.replace(/-/g, '+').replace(/_/g, '/'));
+        const json = atob(payloadBase64.replace(/-/g, "+").replace(/_/g, "/"));
         const payload = JSON.parse(json);
-        if (payload.exp && Date.now() >= payload.exp * 1000) {
+        if (typeof payload.exp === "number" && Date.now() >= payload.exp) {
             return true;
         }
         return false;

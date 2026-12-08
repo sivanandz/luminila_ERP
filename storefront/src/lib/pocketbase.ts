@@ -38,6 +38,8 @@ export interface StorefrontVariant {
     id: string;
     label: string;
     stock_level: number;
+    /** SF-7: the order API charges this on top of the product price. */
+    price_adjustment?: number;
 }
 
 export interface StorefrontCartItem {

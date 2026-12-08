@@ -136,8 +136,15 @@ function trustProxyHeaders(): boolean {
  * use the right-most hop (or `TRUSTED_PROXY_HOPS` entries from the right).
  * Otherwise give the request its own bucket rather than trusting a header any
  * caller can forge.
+ *
+ * `sharedKey`: a route with no per-resource limit of its own (send-otp has the
+ * per-phone OTP caps, the order route keys on phone) passes one so its
+ * limiter still bounds total traffic; every caller then shares that bucket.
+ *
+ * shortcut: without a trusted proxy a route handler has no client address, so
+ * nothing separates callers — set TRUST_PROXY_HEADERS=1 behind a proxy.
  */
-export function clientKeyFromHeaders(headers: Headers): string {
+export function clientKeyFromHeaders(headers: Headers, sharedKey?: string): string {
     if (trustProxyHeaders()) {
         const cfConnectingIp = headers.get('cf-connecting-ip')?.trim();
         if (cfConnectingIp) return cfConnectingIp;
@@ -154,9 +161,8 @@ export function clientKeyFromHeaders(headers: Headers): string {
         const direct = headers.get('x-real-ip')?.trim();
         if (direct) return direct;
     }
-    // No trusted proxy (or no usable header): a separate bucket per request,
-    // never a caller-supplied key and never a shared "unknown" bucket.
-    return `direct:${Date.now().toString(36)}:${Math.random().toString(36).slice(2)}`;
+    // No trusted proxy (or no usable header): never a caller-supplied key.
+    return sharedKey ?? `direct:${Date.now().toString(36)}:${Math.random().toString(36).slice(2)}`;
 }
 
 export function checkPublicRateLimit(

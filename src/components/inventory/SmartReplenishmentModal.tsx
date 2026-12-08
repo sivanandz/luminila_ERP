@@ -275,9 +275,16 @@ export function SmartReplenishmentModal({
                                                                         (+{it.pendingPOQuantity} PO)
                                                                     </span>
                                                                 )}
+                                                                {(it.pendingSOQuantity || 0) > 0 && (
+                                                                    <span className="text-rose-300 ml-1">
+                                                                        (-{it.pendingSOQuantity} SO)
+                                                                    </span>
+                                                                )}
                                                             </span>
                                                             <span className="text-[10px] text-moonstone/70">
                                                                 Threshold: {it.lowStockThreshold}
+                                                                {it.minOrderQty ? ` · MOQ ${it.minOrderQty}` : ""}
+                                                                {it.leadTimeDays ? ` · ${it.leadTimeDays}d lead` : ""}
                                                             </span>
                                                         </div>
 

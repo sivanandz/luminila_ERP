@@ -104,8 +104,14 @@ export async function getMarketingCampaigns(): Promise<MarketingCampaign[]> {
             sort: "-created",
         });
         if (records.length > 0) {
-            persistLocalCampaigns(records);
-            return records;
+            // FIN-1: map the stored select back onto the app's status names.
+            const mapped = records.map((record) => ({
+                ...record,
+                status: fromPbStatus(String((record as { status?: string }).status || "")),
+                title: String((record as { title?: string }).title || (record as { name?: string }).name || "Campaign"),
+            }));
+            persistLocalCampaigns(mapped);
+            return mapped;
         }
     } catch (error) {
         // Only a missing collection may fall back to the local cache; an
@@ -136,6 +142,23 @@ export async function getMarketingCampaigns(): Promise<MarketingCampaign[]> {
 }
 
 /**
+ * FIN-1: the PocketBase select is draft/running/completed/cancelled; the app
+ * model uses active/paused. Map at the write and read boundaries.
+ */
+function toPbStatus(status: MarketingCampaign["status"]): string {
+    if (status === "active") return "running";
+    if (status === "paused") return "cancelled";
+    return status;
+}
+
+function fromPbStatus(status?: string): MarketingCampaign["status"] {
+    if (status === "running") return "active";
+    if (status === "cancelled") return "paused";
+    if (status === "completed") return "completed";
+    return "draft";
+}
+
+/**
  * Create a new campaign entry
  */
 export async function createMarketingCampaign(
@@ -160,7 +183,13 @@ export async function createMarketingCampaign(
         // PocketBase ids are server-generated 15-char strings; sending a custom
         // `cmp_…` id fails validation and silently dropped the campaign to the
         // local cache (CRM-11).
-        const { id: _clientId, created_at: _clientCreatedAt, ...payload } = newRecord;
+        const { id: _clientId, created_at: _clientCreatedAt, ...rest } = newRecord;
+        const payload = {
+            ...rest,
+            // FIN-1: `name` is required and the local status names are not in the select.
+            name: rest.title || "Campaign",
+            status: toPbStatus(rest.status),
+        };
         const pbRecord = await pb.collection(CAMPAIGNS_COLLECTION).create(payload);
         newRecord.id = pbRecord.id;
         newRecord.created_at = String(pbRecord.created || newRecord.created_at);

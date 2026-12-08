@@ -63,6 +63,9 @@ function getTypeBadge(type: string) {
     if (type === 'estimate') {
         return { bg: "bg-orange-500/10", text: "text-orange-400", border: "border-orange-500/20", label: "Estimate" };
     }
+    if (type === 'proforma') {
+        return { bg: "bg-purple-500/10", text: "text-purple-400", border: "border-purple-500/20", label: "Proforma" };
+    }
     return { bg: "bg-blue-500/10", text: "text-blue-400", border: "border-blue-500/20", label: "Order" };
 }
 
@@ -146,7 +149,7 @@ export default function OrdersPage() {
                         <Select value={activeTab} onValueChange={(v) => v && setActiveTab(v as OrderType | 'all')}>
                             <SelectTrigger className="w-full h-10 bg-card border-border text-xs font-semibold px-3 rounded-xl flex items-center justify-between shadow-xs">
                                 <span className="font-semibold text-xs text-foreground">
-                                    {activeTab === 'all' ? 'All Orders & Estimates' : activeTab === 'sales_order' ? 'Confirmed Orders' : 'Estimates & Quotes'}
+                                    {activeTab === 'all' ? 'All Orders & Estimates' : activeTab === 'sales_order' ? 'Confirmed Orders' : activeTab === 'proforma' ? 'Proforma Invoices' : 'Estimates & Quotes'}
                                 </span>
                             </SelectTrigger>
                             <SelectContent className="bg-popover border-border">
@@ -156,6 +159,9 @@ export default function OrdersPage() {
                                 <SelectItem value="sales_order" className="text-xs font-medium py-2">
                                     Confirmed Orders
                                 </SelectItem>
+                                <SelectItem value="proforma" className="text-xs font-medium py-2">
+                                    Proforma Invoices
+                                </SelectItem>
                                 <SelectItem value="estimate" className="text-xs font-medium py-2">
                                     Estimates &amp; Quotes
                                 </SelectItem>
@@ -164,7 +170,7 @@ export default function OrdersPage() {
                     </div>
 
                     <div className="hidden sm:flex items-center gap-1 bg-surface-navy p-1 rounded-lg border border-surface-hover">
-                        {(['all', 'sales_order', 'estimate'] as const).map((tab) => (
+                        {(['all', 'sales_order', 'proforma', 'estimate'] as const).map((tab) => (
                             <button
                                 key={tab}
                                 onClick={() => setActiveTab(tab)}
@@ -173,7 +179,7 @@ export default function OrdersPage() {
                                     : 'text-moonstone hover:text-white hover:bg-white/5'
                                     }`}
                             >
-                                {tab === 'all' ? 'All' : tab === 'sales_order' ? 'Orders' : 'Estimates'}
+                                {tab === 'all' ? 'All' : tab === 'sales_order' ? 'Orders' : tab === 'proforma' ? 'Proforma' : 'Estimates'}
                             </button>
                         ))}
                     </div>

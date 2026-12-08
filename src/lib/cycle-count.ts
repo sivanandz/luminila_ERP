@@ -291,7 +291,9 @@ export async function commitTrayAudit(
         // 3. Reconcile Misplaced Items
         const misplacedMap = decisions.misplacedActions || {};
         for (const item of diff.misplaced) {
-            if (misplacedMap[item.sku] === "move_to_tray") {
+            // INV-8: the tray UI's default is "move to tray", so an item with no
+            // explicit decision must move; only "keep_original" skips it.
+            if (misplacedMap[item.sku] !== "keep_original") {
                 if (!(await claimAuditAdjustment(claimBase, "misplaced", item.sku))) continue;
                 try {
                     await pb.collection("products").update(item.productId, {

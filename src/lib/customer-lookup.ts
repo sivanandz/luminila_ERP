@@ -2,7 +2,7 @@
  * Customer Lookup - Links WhatsApp chats to customers table using PocketBase
  */
 
-import { pb, ensureAuth, accountScopeEmail, sanitizeFilter } from './pocketbase';
+import { pb, ensureAuth, accountScopeEmail, canActOnTenant, sanitizeFilter } from './pocketbase';
 import { ClientResponseError } from 'pocketbase';
 import type { Sale } from '../types/database';
 
@@ -313,11 +313,9 @@ export async function logCustomerInteraction(
 
 function canActOnCustomerRecord(record?: { account_email?: string } | Record<string, unknown> | null): boolean {
     if (!record) return false;
-    const scope = accountScopeEmail();
-    if (!scope) return true;
-    const recEmail = (record as Record<string, unknown>).account_email;
-    if (!recEmail) return true;
-    return String(recEmail).trim().toLowerCase() === scope.trim().toLowerCase();
+    // FIN-3: fail closed through the shared guard. The old version returned true
+    // when the session had no scope or the row had no owner.
+    return canActOnTenant((record as { account_email?: string }).account_email, pb);
 }
 
 /**

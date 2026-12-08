@@ -11,6 +11,7 @@
  */
 
 import { pb, getCurrentTenantEmail, sanitizeFilter } from './pocketbase';
+import { pbBound } from './analytics-v2/range';
 import { createInvoiceFromSale } from './invoice';
 import { enqueueTask } from './concurrency';
 import { adjustLocationStock } from './multi-location';
@@ -29,6 +30,8 @@ export interface POSCartItem {
     variant: string;
     price: number;
     quantity: number;
+    actualQuantity?: number;
+    unitFactor?: number;
     remarks?: string;
     productId?: string;   // PocketBase product ID
     variantId?: string;   // PocketBase variant ID
@@ -286,6 +289,9 @@ export async function createPOSSale(data: POSSaleData): Promise<POSSaleResult> {
                 product: item.productId || null,
                 variant: item.variantId || null,
                 quantity: item.quantity,
+                actual_quantity: Math.max(item.quantity, Number(item.actualQuantity ?? item.quantity) || item.quantity),
+                billed_quantity: item.quantity,
+                unit_factor: Number(item.unitFactor ?? 1) || 1,
                 unit_price: item.price,
                 unit_cost: unitCosts.get(item.variantId || item.productId || '') ?? null,
                 total_price: item.price * item.quantity,
@@ -313,12 +319,16 @@ export async function createPOSSale(data: POSSaleData): Promise<POSSaleResult> {
         // last channel-specific copy of the stock logic.
         const stockLines = data.items
             .filter((item) => Boolean(item.productId))
-            .map((item) => ({
-                productId: item.productId as string,
-                variantId: item.variantId,
-                quantity: item.quantity,
-                name: item.name,
-            }));
+            .map((item) => {
+                const actualQty = Math.max(item.quantity, Number(item.actualQuantity ?? item.quantity) || item.quantity);
+                const factor = Math.max(1, Number(item.unitFactor ?? 1) || 1);
+                return {
+                    productId: item.productId as string,
+                    variantId: item.variantId,
+                    quantity: actualQty * factor,
+                    name: item.name,
+                };
+            });
         if (stockLines.length > 0) {
             const stockResult = await applyChannelStock(toStockDb(pb), stockLines, {
                 accountEmail: getCurrentTenantEmail(),
@@ -540,7 +550,7 @@ export async function getTodaysSalesSummary(): Promise<{
         today.setHours(0, 0, 0, 0);
 
         const sales = await pb.collection('sales').getFullList<Sale>({
-            filter: `channel="pos" && created>="${today.toISOString()}" && account_email="${sanitizeFilter(getCurrentTenantEmail())}"`,
+            filter: `channel="pos" && created>="${pbBound(today.toISOString())}" && account_email="${sanitizeFilter(getCurrentTenantEmail())}"`,
         });
 
         return {

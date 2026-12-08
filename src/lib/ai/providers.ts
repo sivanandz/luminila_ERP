@@ -439,6 +439,15 @@ export async function markProviderTested(
         .update(row.id, { last_test_ok: ok, last_tested_at: new Date().toISOString() });
 }
 
+/** Origin of a URL, or '' when it does not parse (used to pin stored credentials). */
+function originOf(url: string): string {
+    try {
+        return new URL(url).origin;
+    } catch {
+        return '';
+    }
+}
+
 /** Build a throwaway provider config for "test before save" requests. */
 export function providerFromInputForTest(
     adminClient: PocketBase,
@@ -474,6 +483,11 @@ export function providerFromInputForTest(
             : rows.find((candidate) => candidate.base_url === input.baseUrl && candidate.model === input.model);
         if (!row) throw new AiConfigError('Provide an API key to test this provider.', 'missing_api_key');
         const stored = rowToProvider(row, env);
+        // AI-1: a stored key is only ever sent to the origin it was stored for.
+        // Without this, a caller-supplied baseUrl received the decrypted key.
+        if (originOf(input.baseUrl) !== originOf(stored.baseUrl)) {
+            throw new AiConfigError('Changing the provider URL requires its own API key.', 'missing_api_key');
+        }
         return {
             ...stored,
             name: input.name || stored.name,

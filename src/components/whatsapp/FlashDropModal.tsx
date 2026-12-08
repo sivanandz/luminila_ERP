@@ -136,6 +136,13 @@ export function FlashDropModal({
         const dropPrice = Math.round(origPrice * 0.85); // Default 15% drop discount
         const sku = `${prod.sku || ''}${variant.sku_suffix ? `-${variant.sku_suffix}` : ''}` || prod.sku || 'SKU-001';
 
+        // WA-9: `stock_level || 5` turned a sold-out variant (0) into 5 units.
+        const available = Math.max(0, Math.min(10, Number(variant.stock_level) || 0));
+        if (available < 1) {
+            toast.error(`"${prod.name}" is out of stock, so it cannot be added to a flash drop.`);
+            return;
+        }
+
         const newItem: FlashDropItem = {
             productId: prod.id,
             variantId: variant.id,
@@ -144,7 +151,7 @@ export function FlashDropModal({
             imageUrl: prod.image_url || undefined,
             originalPrice: origPrice,
             dropPrice,
-            allocatedStock: Math.max(1, Math.min(10, variant.stock_level || 5)),
+            allocatedStock: available,
         };
 
         setSelectedItems(prev => [...prev.filter(i => i.variantId !== newItem.variantId), newItem]);

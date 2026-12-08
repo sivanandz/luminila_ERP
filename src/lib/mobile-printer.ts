@@ -97,8 +97,10 @@ export class MobilePrinter {
             printFrame.contentWindow?.focus();
             printFrame.contentWindow?.print();
             setTimeout(() => {
+                // UI-1: removing the frame after 1s aborted mobile print spoolers
+                // that were still resolving. Keep it alive well past the dialog.
                 document.body.removeChild(printFrame);
-            }, 1000);
+            }, 60_000);
         }, 300);
     }
 

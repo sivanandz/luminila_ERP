@@ -156,3 +156,119 @@ export function weightedAverageCost(receipts: CostReceipt[]): number {
     if (units <= 0) return 0;
     return Math.round((value / units) * 100) / 100;
 }
+
+export type ValuationMethod = 'weighted_avg' | 'fifo' | 'lifo' | 'last_purchase' | 'standard';
+
+export interface CostLayer {
+    id?: string;
+    receiptDate: string;
+    quantityRemaining: number;
+    unitCost: number;
+}
+
+/**
+ * Pure FIFO / LIFO cost-layer consumption in integer paise.
+ */
+export function consumeCostLayers(
+    layers: CostLayer[],
+    qtyToConsume: number,
+    order: 'fifo' | 'lifo' = 'fifo'
+): {
+    cogs: number;
+    consumedQty: number;
+    shortfall: number;
+    remainingLayers: CostLayer[];
+} {
+    const requested = Math.max(0, Number(qtyToConsume) || 0);
+    if (requested === 0 || !Array.isArray(layers) || layers.length === 0) {
+        return { cogs: 0, consumedQty: 0, shortfall: requested, remainingLayers: layers || [] };
+    }
+
+    const indexed = layers
+        .map((l, idx) => ({ ...l, _idx: idx, quantityRemaining: Math.max(0, Number(l.quantityRemaining) || 0) }))
+        .sort((a, b) => {
+            const cmp = String(a.receiptDate || '').localeCompare(String(b.receiptDate || ''));
+            return order === 'fifo' ? cmp || a._idx - b._idx : -cmp || b._idx - a._idx;
+        });
+
+    let left = requested;
+    let cogsPaise = 0;
+    let consumed = 0;
+
+    for (const layer of indexed) {
+        if (left <= 0) break;
+        if (layer.quantityRemaining <= 0) continue;
+        const take = Math.min(left, layer.quantityRemaining);
+        layer.quantityRemaining = Math.round((layer.quantityRemaining - take) * 1000) / 1000;
+        cogsPaise += Math.round(take * toPaise(layer.unitCost));
+        consumed = Math.round((consumed + take) * 1000) / 1000;
+        left = Math.round((left - take) * 1000) / 1000;
+    }
+
+    const remainingLayers = indexed
+        .sort((a, b) => a._idx - b._idx)
+        .map(({ _idx: _ignored, ...rest }) => rest);
+
+    return {
+        cogs: fromPaise(cogsPaise),
+        consumedQty: consumed,
+        shortfall: Math.max(0, left),
+        remainingLayers,
+    };
+}
+
+/**
+ * Pure closing stock valuation by method (Weighted Avg, FIFO, LIFO, Last Purchase, Standard).
+ */
+export function computeStockValuationByMethod(params: {
+    method: ValuationMethod;
+    layers: CostLayer[];
+    currentQty: number;
+    weightedAvgCost: number;
+    standardCost?: number;
+    lastPurchaseCost?: number;
+}): { unitCost: number; stockValue: number } {
+    const qty = Math.max(0, Number(params.currentQty) || 0);
+    if (qty === 0) return { unitCost: 0, stockValue: 0 };
+
+    const layers = (params.layers || []).filter((l) => Number(l.quantityRemaining) > 0);
+    if ((params.method === 'fifo' || params.method === 'lifo') && layers.length > 0) {
+        // Closing layers represent remaining stock; if total layer qty < currentQty,
+        // price the unlayered tail at weightedAvgCost.
+        const sorted = [...layers].sort((a, b) =>
+            params.method === 'fifo'
+                ? String(a.receiptDate || '').localeCompare(String(b.receiptDate || ''))
+                : String(b.receiptDate || '').localeCompare(String(a.receiptDate || ''))
+        );
+        let needed = qty;
+        let totalPaise = 0;
+        for (const l of sorted) {
+            if (needed <= 0) break;
+            const take = Math.min(needed, Number(l.quantityRemaining) || 0);
+            totalPaise += Math.round(take * toPaise(l.unitCost));
+            needed = Math.round((needed - take) * 1000) / 1000;
+        }
+        if (needed > 0) {
+            totalPaise += Math.round(needed * toPaise(params.weightedAvgCost));
+        }
+        const stockValue = fromPaise(totalPaise);
+        const unitCost = Math.round((stockValue / qty) * 100) / 100;
+        return { unitCost, stockValue };
+    }
+
+    if (params.method === 'last_purchase') {
+        const sortedDesc = [...layers].sort((a, b) =>
+            String(b.receiptDate || '').localeCompare(String(a.receiptDate || ''))
+        );
+        const unit = Number(params.lastPurchaseCost ?? sortedDesc[0]?.unitCost ?? params.weightedAvgCost) || 0;
+        return { unitCost: unit, stockValue: fromPaise(Math.round(qty * toPaise(unit))) };
+    }
+
+    if (params.method === 'standard') {
+        const unit = Number(params.standardCost ?? params.weightedAvgCost) || 0;
+        return { unitCost: unit, stockValue: fromPaise(Math.round(qty * toPaise(unit))) };
+    }
+
+    const wac = Math.max(0, Number(params.weightedAvgCost) || 0);
+    return { unitCost: wac, stockValue: fromPaise(Math.round(qty * toPaise(wac))) };
+}

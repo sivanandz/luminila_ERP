@@ -21,6 +21,12 @@ interface ProductFormData {
     category: string;
     basePrice: number;
     costPrice: number;
+    base_unit?: string;
+    alternate_unit?: string;
+    unit_conversion_factor?: number;
+    track_batches?: boolean;
+    track_serials?: boolean;
+    valuation_method?: 'weighted_avg' | 'fifo' | 'lifo' | 'last_purchase' | 'standard';
     variants: ProductVariant[];
 }
 
@@ -43,6 +49,12 @@ export function ProductForm({ initialData, onSubmit, onCancel, isLoading }: Prod
         category: initialData?.category || "Earrings",
         basePrice: initialData?.basePrice || 0,
         costPrice: initialData?.costPrice || 0,
+        base_unit: initialData?.base_unit || "pcs",
+        alternate_unit: initialData?.alternate_unit || "",
+        unit_conversion_factor: initialData?.unit_conversion_factor || 12,
+        track_batches: initialData?.track_batches ?? false,
+        track_serials: initialData?.track_serials ?? false,
+        valuation_method: initialData?.valuation_method || "weighted_avg",
         variants: initialData?.variants || [
             { id: "1", name: "Default", priceAdjustment: 0, stock: 0 },
         ],
@@ -206,6 +218,79 @@ export function ProductForm({ initialData, onSubmit, onCancel, isLoading }: Prod
                             ? `Margin: ${Math.round(((formData.basePrice - formData.costPrice) / formData.basePrice) * 100)}%`
                             : "For profit calculation"}
                     </p>
+                </div>
+            </div>
+
+            {/* Wholesale / Alternate Unit */}
+            <div className="grid grid-cols-3 gap-4 p-3 rounded-lg border border-border bg-muted/20">
+                <div>
+                    <label className="block text-xs font-medium mb-1">Base Unit</label>
+                    <input
+                        type="text"
+                        value={formData.base_unit || "pcs"}
+                        onChange={(e) => updateField("base_unit", e.target.value)}
+                        placeholder="pcs"
+                        className="input"
+                    />
+                </div>
+                <div>
+                    <label className="block text-xs font-medium mb-1">Alternate Unit (Wholesale)</label>
+                    <input
+                        type="text"
+                        value={formData.alternate_unit || ""}
+                        onChange={(e) => updateField("alternate_unit", e.target.value)}
+                        placeholder="e.g. box, doz"
+                        className="input"
+                    />
+                </div>
+                <div>
+                    <label className="block text-xs font-medium mb-1">1 Alt Unit = N Base</label>
+                    <input
+                        type="number"
+                        min={1}
+                        value={formData.unit_conversion_factor || 12}
+                        onChange={(e) => updateField("unit_conversion_factor", parseFloat(e.target.value) || 1)}
+                        className="input"
+                    />
+                </div>
+            </div>
+
+            {/* Batch / Serial & Valuation Tracking */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 p-3 rounded-lg border border-border bg-muted/20 items-center">
+                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                    <input
+                        type="checkbox"
+                        checked={Boolean(formData.track_batches)}
+                        onChange={(e) => updateField("track_batches", e.target.checked)}
+                    />
+                    Track Lot / Plating Batches (FEFO)
+                </label>
+                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                    <input
+                        type="checkbox"
+                        checked={Boolean(formData.track_serials)}
+                        onChange={(e) => updateField("track_serials", e.target.checked)}
+                    />
+                    Track Serial / HUID Numbers
+                </label>
+                <div>
+                    <label className="block text-xs font-medium mb-1">Stock Valuation Method</label>
+                    <select
+                        value={formData.valuation_method || "weighted_avg"}
+                        onChange={(e) =>
+                            updateField(
+                                "valuation_method",
+                                e.target.value as ProductFormData["valuation_method"]
+                            )
+                        }
+                        className="input"
+                    >
+                        <option value="weighted_avg">Weighted Average</option>
+                        <option value="fifo">FIFO</option>
+                        <option value="lifo">LIFO</option>
+                        <option value="last_purchase">Last Purchase Cost</option>
+                        <option value="standard">Standard Cost</option>
+                    </select>
                 </div>
             </div>
 

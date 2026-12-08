@@ -27,6 +27,8 @@ import {
 } from "@/components/ui/table";
 import { formatINR } from "@/lib/gst";
 import { usePermissions } from "@/hooks/usePermissions";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { BomTemplatesTab, JobWorkWipTab } from "@/components/manufacturing/BomAndJobWorkTabs";
 import {
     computeKarigarJobCost,
     deleteKarigarJob,
@@ -169,9 +171,17 @@ export default function ManufacturingPage() {
 
     return (
         <div className="flex flex-col h-full overflow-hidden">
-            <Header title="Karigar Jobs" subtitle="Metal issued, making charges and loss reconciliation" />
+            <Header title="Karigar & Manufacturing" subtitle="BOM assembly, job-work WIP, metal loss & costing" />
 
             <div className="flex-1 overflow-y-auto p-3 sm:p-4 md:p-6 space-y-6">
+                <Tabs defaultValue="costing" className="space-y-4">
+                    <TabsList>
+                        <TabsTrigger value="costing">Karigar Costing</TabsTrigger>
+                        <TabsTrigger value="bom">BOM &amp; Production Runs</TabsTrigger>
+                        <TabsTrigger value="jobwork">Job-Work WIP Ledger</TabsTrigger>
+                    </TabsList>
+
+                    <TabsContent value="costing" className="space-y-6">
                 <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
                     <Card className="xl:col-span-2 bg-card">
                         <CardHeader>
@@ -380,6 +390,16 @@ export default function ManufacturingPage() {
                         )}
                     </CardContent>
                 </Card>
+                    </TabsContent>
+
+                    <TabsContent value="bom">
+                        <BomTemplatesTab />
+                    </TabsContent>
+
+                    <TabsContent value="jobwork">
+                        <JobWorkWipTab />
+                    </TabsContent>
+                </Tabs>
             </div>
         </div>
     );

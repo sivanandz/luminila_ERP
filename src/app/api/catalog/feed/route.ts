@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createTenantClient, sanitizeFilter } from '@/lib/pocketbase';
 import { getStorefrontBinding, normalizeBindingEmail } from '@/lib/storefront';
-import { resolvePublicCatalogOrigin } from '@/lib/meta-catalog-batch';
+import { buildCatalogTenantToken, resolvePublicCatalogOrigin } from '@/lib/meta-catalog-batch';
 import { authenticateOperator, constantTimeEqual, tenantAccessAllowed, extractBearer } from '@/lib/api-auth';
 import { getChannelPriceFromList } from '@/lib/pricing-rules';
 import { loadTenantChannelDefinitions } from '@/lib/server-pricing';
@@ -126,13 +126,15 @@ export async function GET(req: NextRequest) {
         const rows: string[][] = [];
         const origin = resolvePublicCatalogOrigin(req);
         const binding = await getStorefrontBinding(accountEmail || undefined);
-        const brand = (binding.brandName || 'Niththigal Jewellery').replace(/"/g, '""');
+        // INV-5: quote every cell and neutralise spreadsheet formula prefixes.
+        const cell = (value: string) => `"${(/^[=+\-@\t\r]/.test(value) ? `'${value}` : value).replace(/"/g, '""')}"`;
+        const brand = binding.brandName || 'Niththigal Jewellery';
+        // INV-5: the public link carries an opaque tenant token, never the email.
+        const tenantParam = `tenant=${encodeURIComponent(buildCatalogTenantToken(accountEmail))}`;
 
         for (const p of products) {
             const pVariants = variantsByProduct.get(p.id) || [];
-            const cleanDescription = (p.description || p.name || '')
-                .replace(/[\r\n]+/g, ' ')
-                .replace(/"/g, '""');
+            const cleanDescription = (p.description || p.name || '').replace(/[\r\n]+/g, ' ');
             const channelPrice = getChannelPriceFromList(
                 {
                     base_price: Number(p.base_price) || 0,
@@ -144,7 +146,7 @@ export async function GET(req: NextRequest) {
             );
             const imageLink = (p.image_url && p.image_url.startsWith('http'))
                 ? p.image_url
-                : `${origin}/api/catalog/image?id=${p.id}${accountEmail ? `&account_email=${encodeURIComponent(accountEmail)}` : ''}`;
+                : `${origin}/api/catalog/image?id=${p.id}&${tenantParam}`;
 
             if (pVariants.length === 0) {
                 // Standalone product
@@ -158,16 +160,16 @@ export async function GET(req: NextRequest) {
                 const chatLink = `https://wa.me/${phone}?text=${encodeURIComponent(`Hello, I want to order ${p.name} (SKU: ${sku})`)}`;
 
                 rows.push([
-                    `"${sku}"`,
-                    `"${p.name.replace(/"/g, '""')}"`,
-                    `"${cleanDescription}"`,
-                    `"${availability}"`,
+                    cell(sku),
+                    cell(p.name),
+                    cell(cleanDescription),
+                    cell(availability),
                     '"new"',
-                    `"${priceFormatted}"`,
-                    `"${chatLink}"`,
-                    `"${imageLink}"`,
-                    `"${brand}"`,
-                    `"${sku}"`,
+                    cell(priceFormatted),
+                    cell(chatLink),
+                    cell(imageLink),
+                    cell(brand),
+                    cell(sku),
                     '""',
                     '""'
                 ]);
@@ -179,22 +181,22 @@ export async function GET(req: NextRequest) {
                     const variantStock = Number(v.stock_level) || 0;
                     const availability = variantStock > 0 ? 'in stock' : 'out of stock';
                     const priceFormatted = `${variantPrice.toFixed(2)} INR`;
-                    const title = `${p.name} - ${v.variant_name || 'Standard'}`.replace(/"/g, '""');
+                    const title = `${p.name} - ${v.variant_name || 'Standard'}`;
                     const chatLink = `https://wa.me/${phone}?text=${encodeURIComponent(`Hello, I want to order ${title} (SKU: ${variantSku})`)}`;
 
                     rows.push([
-                        `"${variantSku}"`,
-                        `"${title}"`,
-                        `"${cleanDescription}"`,
-                        `"${availability}"`,
+                        cell(variantSku),
+                        cell(title),
+                        cell(cleanDescription),
+                        cell(availability),
                         '"new"',
-                        `"${priceFormatted}"`,
-                        `"${chatLink}"`,
-                        `"${imageLink}"`,
-                        `"${brand}"`,
-                        `"${p.sku || p.id}"`, // item_group_id groups variants under same parent
-                        `"${(v.color || '').replace(/"/g, '""')}"`,
-                        `"${(v.material || '').replace(/"/g, '""')}"`
+                        cell(priceFormatted),
+                        cell(chatLink),
+                        cell(imageLink),
+                        cell(brand),
+                        cell(p.sku || p.id), // item_group_id groups variants under same parent
+                        cell(v.color || ''),
+                        cell(v.material || '')
                     ]);
                 }
             }

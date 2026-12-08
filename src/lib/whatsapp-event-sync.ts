@@ -1138,6 +1138,9 @@ export function initWhatsAppEventSync(): () => void {
     }
 
     isSubscribed = true;
+    // WA-10: an unmount that lands before the async subscribes resolve used to
+    // leave those subscriptions alive forever (and a later init added another).
+    let disposed = false;
     if (isEditGateToastShown()) {
         editGateDetected = true;
     }
@@ -1171,6 +1174,10 @@ export function initWhatsAppEventSync(): () => void {
             });
         })
         .then(() => {
+            if (disposed) {
+                pb.collection('products').unsubscribe('*').catch(() => {});
+                return;
+            }
             unsubscribeProducts = () => {
                 pb.collection('products').unsubscribe('*').catch(() => {});
             };
@@ -1198,6 +1205,10 @@ export function initWhatsAppEventSync(): () => void {
             queueProductCatalogSync(record.product, 'update');
         })
         .then(() => {
+            if (disposed) {
+                pb.collection('product_variants').unsubscribe('*').catch(() => {});
+                return;
+            }
             unsubscribeVariants = () => {
                 pb.collection('product_variants').unsubscribe('*').catch(() => {});
             };
@@ -1207,6 +1218,7 @@ export function initWhatsAppEventSync(): () => void {
         });
 
     return () => {
+        disposed = true;
         isSubscribed = false;
         if (unsubscribeProducts) unsubscribeProducts();
         if (unsubscribeVariants) unsubscribeVariants();

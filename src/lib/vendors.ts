@@ -28,6 +28,8 @@ export interface Vendor {
     address: string | null;
     gstin?: string;
     pan?: string;
+    state_code?: string;
+    opening_balance?: number;
     payment_terms?: string;
     notes?: string;
     account_email?: string;
@@ -149,6 +151,18 @@ async function requireOwnedVendorProduct(id: string): Promise<void> {
     }
 }
 
+/** INV-GST-2: a vendor mapping may only link this store's variant. */
+async function requireOwnedVariant(id: string): Promise<void> {
+    const tenant = accountScopeEmail();
+    if (!tenant) throw new Error('No tenant account resolved; vendor changes are unavailable.');
+    const variant = await pb
+        .collection('product_variants')
+        .getOne<{ id: string; account_email?: string }>(id);
+    if (variant.account_email && variant.account_email !== tenant) {
+        throw new Error('Product variant does not belong to this store.');
+    }
+}
+
 export async function updateVendor(id: string, updates: Partial<Vendor>): Promise<Vendor> {
     try {
         await requireOwnedVendor(id);
@@ -195,6 +209,10 @@ export async function addVendorProduct(mapping: {
     lead_time_days?: number;
 }): Promise<VendorProduct> {
     try {
+        // INV-GST-2: both ids are caller-supplied; a bare create under the
+        // tenant client could map another store's vendor/variant.
+        await requireOwnedVendor(mapping.vendor_id);
+        await requireOwnedVariant(mapping.variant_id);
         const record = await pb.collection('vendor_products').create({
             account_email: accountScopeEmail(),
             vendor: mapping.vendor_id,

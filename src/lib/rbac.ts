@@ -300,16 +300,48 @@ export async function setUserRoles(userId: string, roleIds: string[]): Promise<v
         }
     }
     const safeUserId = sanitizeFilter(userId);
-    // Remove all existing roles this tenant owns for the user.
-    const existingRoles = await pb.collection('user_roles').getFullList({
+    const existingRoles = await pb.collection('user_roles').getFullList<{ id: string; role?: string }>({
         filter: `user="${safeUserId}"${userRoleTenantClause(accountEmail)}`
     });
-    for (const ur of existingRoles) {
-        await pb.collection('user_roles').delete(ur.id);
+    const existingRoleIds = new Set(existingRoles.map((ur) => String(ur.role || '')));
+    const wantedRoleIds = new Set(roleIds);
+
+    // SEC-8: never strip the last active administrator's Admin role.
+    if (await isAdmin(userId)) {
+        let keepsAdmin = false;
+        for (const roleId of wantedRoleIds) {
+            const role = await pb.collection('roles').getOne<{ name?: string; is_system?: boolean }>(roleId).catch(() => null);
+            if (isSystemAdminRole(role)) {
+                keepsAdmin = true;
+                break;
+            }
+        }
+        if (!keepsAdmin) {
+            const tenantFilter = `account_email = "${sanitizeFilter(accountEmail)}"`;
+            const links = await pb.collection('user_roles').getFullList({ filter: tenantFilter, expand: 'role' });
+            const adminUserIds = new Set(
+                links
+                    .filter((link) => isSystemAdminRole(link.expand?.role as { name?: string; is_system?: boolean } | undefined))
+                    .map((link) => String(link.user || ''))
+            );
+            const tenantUsers = await pb.collection('users').getFullList({ filter: tenantFilter });
+            const activeAdmins = tenantUsers.filter((user) => adminUserIds.has(user.id) && user.is_active !== false);
+            if (activeAdmins.length <= 1) {
+                throw new Error('Cannot remove the last active administrator role.');
+            }
+        }
     }
-    // Add new roles
-    for (const roleId of roleIds) {
+
+    // SEC-8: create the added roles BEFORE deleting the removed ones. Deleting
+    // first stripped an Admin's own link mid-operation, so every create was
+    // refused by the role rule and the lockout stuck.
+    for (const roleId of wantedRoleIds) {
+        if (existingRoleIds.has(roleId)) continue;
         await pb.collection('user_roles').create({ user: userId, role: roleId, account_email: accountEmail });
+    }
+    for (const ur of existingRoles) {
+        if (wantedRoleIds.has(String(ur.role || ''))) continue;
+        await pb.collection('user_roles').delete(ur.id);
     }
 }
 

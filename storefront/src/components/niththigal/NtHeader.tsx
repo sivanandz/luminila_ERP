@@ -13,7 +13,10 @@ import { NtBrand } from "./NtBrand";
 function pageHref(href: string): string {
     const value = (href || "").trim();
     if (value.startsWith("#")) return `/${value}`;
-    return value || "#";
+    // SF-12: a CMS link may only be a same-origin path or an http(s) URL.
+    if (value.startsWith("/") && !value.startsWith("//")) return value;
+    if (/^https?:\/\//i.test(value)) return value;
+    return "/";
 }
 
 function findHashTarget(hash: string): Element | null {
@@ -126,7 +129,7 @@ export function NtHeader() {
         const raw = (item.href || "").trim();
         const hash = raw.startsWith("#") ? raw : raw.startsWith("/#") ? raw.slice(1) : "";
         const hashTarget = findHashTarget(hash);
-        const destination = raw.startsWith("#") ? `/${raw}` : raw || "/";
+        const destination = pageHref(raw);
 
         if (item.filter) {
             event.preventDefault();

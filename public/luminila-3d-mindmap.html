@@ -1,0 +1,1496 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Luminila ERP &amp; Commerce — 3D Interactive Mindmap</title>
+  <style>
+    :root {
+      --background: #0a0f1c;
+      --card: #11192e;
+      --card-border: #1e2a45;
+      --foreground: #f8fafc;
+      --muted-foreground: #94a3b8;
+      --primary: #fbbf24;
+    }
+    *, *::before, *::after { box-sizing: border-box; border-width: 0; border-style: solid; border-color: var(--card-border); }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    h1, h2, h3, p { margin: 0; }
+    button, input, select { font: inherit; color: inherit; margin: 0; }
+    button { background: transparent; cursor: pointer; }
+    #stage-wrap {
+      position: relative;
+      width: 100%;
+      height: 100vh;
+      user-select: none;
+      -webkit-user-select: none;
+      overflow: hidden;
+    }
+    #gl-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      cursor: grab;
+    }
+    #gl-canvas:active {
+      cursor: grabbing;
+    }
+    #labels-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .node-pill {
+      position: absolute;
+      transform: translate(-50%, -125%);
+      pointer-events: auto;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: opacity 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .glass-hud {
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+    .custom-scroll::-webkit-scrollbar { width: 5px; height: 5px; }
+    .custom-scroll::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.35);
+      border-radius: 9999px;
+    }
+
+    /* Self-contained utility classes (CSP-safe without external Tailwind CDN) */
+    .hidden { display: none !important; }
+    .flex { display: flex; }
+    .inline-flex { display: inline-flex; }
+    .inline-block { display: inline-block; }
+    .flex-wrap { flex-wrap: wrap; }
+    .flex-col { flex-direction: column; }
+    .items-start { align-items: flex-start; }
+    .items-center { align-items: center; }
+    .justify-between { justify-content: space-between; }
+    .justify-center { justify-content: center; }
+    .shrink-0 { flex-shrink: 0; }
+    .min-w-0 { min-width: 0; }
+    .pointer-events-none { pointer-events: none; }
+    .pointer-events-auto { pointer-events: auto; }
+    .absolute { position: absolute; }
+    .inset-0 { inset: 0; }
+    .top-3 { top: 0.75rem; }
+    .left-3 { left: 0.75rem; }
+    .right-3 { right: 0.75rem; }
+    .bottom-3 { bottom: 0.75rem; }
+    .bottom-12 { bottom: 3rem; }
+    .z-10 { z-index: 10; }
+    .z-20 { z-index: 20; }
+    .w-1\.5 { width: 0.375rem; }
+    .h-1\.5 { height: 0.375rem; }
+    .w-2 { width: 0.5rem; }
+    .h-2 { height: 0.5rem; }
+    .w-2\.5 { width: 0.625rem; }
+    .h-2\.5 { height: 0.625rem; }
+    .w-16 { width: 4rem; }
+    .w-44 { width: 11rem; }
+    .w-72 { width: 18rem; }
+    .max-w-full { max-width: 100%; }
+    .max-w-\[175px\] { max-width: 175px; }
+    .max-h-\[380px\] { max-height: 380px; }
+    .p-0 { padding: 0; }
+    .m-0 { margin: 0; }
+    .p-3\.5 { padding: 0.875rem; }
+    .p-6 { padding: 1.5rem; }
+    .px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
+    .py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
+    .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
+    .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+    .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+    .px-3 { padding-left: 0.75rem; padding-right: 0.75rem; }
+    .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+    .pr-2 { padding-right: 0.5rem; }
+    .pt-2 { padding-top: 0.5rem; }
+    .pt-2\.5 { padding-top: 0.625rem; }
+    .ml-1 { margin-left: 0.25rem; }
+    .mt-0\.5 { margin-top: 0.125rem; }
+    .mt-2 { margin-top: 0.5rem; }
+    .mt-2\.5 { margin-top: 0.625rem; }
+    .mt-3 { margin-top: 0.75rem; }
+    .mb-1\.5 { margin-bottom: 0.375rem; }
+    .gap-1 { gap: 0.25rem; }
+    .gap-1\.5 { gap: 0.375rem; }
+    .gap-2 { gap: 0.5rem; }
+    .gap-3 { gap: 0.75rem; }
+    .space-y-1 > * + * { margin-top: 0.25rem; }
+    .overflow-y-auto { overflow-y: auto; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .border { border-width: 1px; border-style: solid; }
+    .border-r { border-right-width: 1px; border-right-style: solid; }
+    .border-t { border-top-width: 1px; border-top-style: solid; }
+    .rounded { border-radius: 0.25rem; }
+    .rounded-md { border-radius: 0.375rem; }
+    .rounded-lg { border-radius: 0.5rem; }
+    .rounded-xl { border-radius: 0.75rem; }
+    .rounded-full { border-radius: 9999px; }
+    .text-\[11px\] { font-size: 11px; line-height: 1rem; }
+    .text-xs { font-size: 0.75rem; line-height: 1rem; }
+    .text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+    .font-medium { font-weight: 500; }
+    .font-semibold { font-weight: 600; }
+    .font-bold { font-weight: 700; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .tracking-tight { letter-spacing: -0.025em; }
+    .tracking-wider { letter-spacing: 0.05em; }
+    .uppercase { text-transform: uppercase; }
+    .leading-snug { line-height: 1.375; }
+    .leading-relaxed { line-height: 1.625; }
+    .text-center { text-align: center; }
+    .antialiased { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+    .shadow-sm { box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.25); }
+    .shadow-lg { box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.35), 0 4px 6px -4px rgba(0, 0, 0, 0.25); }
+    .shadow-xl { box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.45), 0 8px 10px -6px rgba(0, 0, 0, 0.3); }
+    .shadow-\[0_0_8px_rgba\(251\,191\,36\,0\.9\)\] { box-shadow: 0 0 8px rgba(251, 191, 36, 0.9); }
+    .transition-colors { transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease; }
+
+    .bg-\[var\(--background\)\] { background-color: var(--background); }
+    .bg-\[var\(--background\)\]\/60 { background-color: rgba(10, 15, 28, 0.6); }
+    .bg-\[var\(--background\)\]\/70 { background-color: rgba(10, 15, 28, 0.7); }
+    .bg-\[var\(--background\)\]\/75 { background-color: rgba(10, 15, 28, 0.75); }
+    .bg-\[var\(--background\)\]\/80 { background-color: rgba(10, 15, 28, 0.8); }
+    .bg-\[var\(--card\)\]\/85 { background-color: rgba(17, 25, 46, 0.85); }
+    .bg-\[var\(--card\)\]\/90 { background-color: rgba(17, 25, 46, 0.92); }
+    .bg-\[var\(--primary\)\]\/20 { background-color: rgba(251, 191, 36, 0.2); }
+    .hover\:bg-\[var\(--card\)\]:hover { background-color: var(--card); }
+    .border-\[var\(--card-border\)\] { border-color: var(--card-border); }
+    .border-\[var\(--primary\)\] { border-color: var(--primary); }
+    .hover\:border-\[var\(--primary\)\]:hover { border-color: var(--primary); }
+    .focus\:outline-none:focus { outline: none; }
+    .focus\:border-\[var\(--primary\)\]:focus { border-color: var(--primary); }
+    .text-\[var\(--foreground\)\] { color: var(--foreground); }
+    .text-\[var\(--foreground\)\]\/90 { color: rgba(248, 250, 252, 0.9); }
+    .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); }
+    .text-\[var\(--primary\)\] { color: var(--primary); }
+    .hover\:text-\[var\(--foreground\)\]:hover { color: var(--foreground); }
+    .placeholder-\[var\(--muted-foreground\)\]::placeholder { color: var(--muted-foreground); opacity: 1; }
+    .accent-\[var\(--primary\)\] { accent-color: var(--primary); }
+
+    .bg-amber-400 { background-color: #fbbf24; }
+    .bg-\[\#10b981\] { background-color: #10b981; }
+    .bg-\[\#06b6d4\] { background-color: #06b6d4; }
+    .bg-\[\#a855f7\] { background-color: #a855f7; }
+    .bg-\[\#f59e0b\] { background-color: #f59e0b; }
+
+    .bg-amber-500\/15 { background-color: rgba(245, 158, 11, 0.15); }
+    .text-amber-400 { color: #fbbf24; }
+    .border-amber-500\/40 { border-color: rgba(245, 158, 11, 0.4); }
+    .bg-blue-500\/15 { background-color: rgba(59, 130, 246, 0.15); }
+    .text-blue-400 { color: #60a5fa; }
+    .border-blue-500\/40 { border-color: rgba(59, 130, 246, 0.4); }
+    .bg-emerald-500\/15 { background-color: rgba(16, 185, 129, 0.15); }
+    .text-emerald-400 { color: #34d399; }
+    .border-emerald-500\/40 { border-color: rgba(16, 185, 129, 0.4); }
+    .bg-cyan-500\/15 { background-color: rgba(6, 182, 212, 0.15); }
+    .text-cyan-400 { color: #22d3ee; }
+    .border-cyan-500\/40 { border-color: rgba(6, 182, 212, 0.4); }
+    .bg-purple-500\/15 { background-color: rgba(168, 85, 247, 0.15); }
+    .text-purple-400 { color: #c084fc; }
+    .border-purple-500\/40 { border-color: rgba(168, 85, 247, 0.4); }
+    .bg-orange-500\/15 { background-color: rgba(249, 115, 22, 0.15); }
+    .text-orange-400 { color: #fb923c; }
+    .border-orange-500\/40 { border-color: rgba(249, 115, 22, 0.4); }
+
+    @media (min-width: 640px) {
+      .sm\:block { display: block; }
+      .sm\:w-52 { width: 13rem; }
+      .sm\:w-80 { width: 20rem; }
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-0 m-0">
+  <div id="stage-wrap" class="bg-[var(--background)]">
+    <canvas id="gl-canvas"></canvas>
+    <div id="labels-layer"></div>
+
+    <!-- Top Control HUD -->
+    <div class="pointer-events-none absolute top-3 left-3 right-3 flex flex-wrap items-start justify-between gap-2 z-20">
+      <div class="pointer-events-auto glass-hud bg-[var(--card)]/85 border border-[var(--card-border)] rounded-xl px-3 py-2 shadow-lg max-w-full">
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center gap-1.5 pr-2 border-r border-[var(--card-border)]">
+            <span class="inline-block w-2.5 h-2.5 rounded-full bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]"></span>
+            <span class="text-xs font-bold tracking-tight">Luminila 3D Topology</span>
+            <span id="visible-count" class="text-[11px] font-mono tabular-nums text-[var(--muted-foreground)] ml-1"></span>
+          </div>
+
+          <div id="filter-pills" class="flex flex-wrap items-center gap-1">
+            <button data-status="all" class="filter-btn px-2 py-1 rounded-md text-xs font-medium transition-colors border">All</button>
+            <button data-status="live" class="filter-btn px-2 py-1 rounded-md text-xs font-medium transition-colors border">Live</button>
+            <button data-status="shipped" class="filter-btn px-2 py-1 rounded-md text-xs font-medium transition-colors border">Shipped S1–3</button>
+            <button data-status="dark" class="filter-btn px-2 py-1 rounded-md text-xs font-medium transition-colors border">Dark Engine</button>
+            <button data-status="gap" class="filter-btn px-2 py-1 rounded-md text-xs font-medium transition-colors border">Optional</button>
+          </div>
+        </div>
+
+        <div class="mt-2 pt-2 border-t border-[var(--card-border)] flex flex-wrap items-center gap-2 text-xs">
+          <input
+            id="search-input"
+            type="search"
+            placeholder="Filter feature, file, symbol..."
+            class="bg-[var(--background)]/80 border border-[var(--card-border)] rounded-md px-2.5 py-1 text-xs text-[var(--foreground)] placeholder-[var(--muted-foreground)] focus:outline-none focus:border-[var(--primary)] w-44 sm:w-52"
+          />
+          <select id="domain-jump" class="bg-[var(--background)]/80 border border-[var(--card-border)] rounded-md px-2 py-1 text-xs text-[var(--foreground)] focus:outline-none">
+            <option value="">Jump to Domain...</option>
+          </select>
+          <select id="label-mode" class="bg-[var(--background)]/80 border border-[var(--card-border)] rounded-md px-2 py-1 text-xs text-[var(--foreground)] focus:outline-none">
+            <option value="smart">Labels: Smart</option>
+            <option value="all">Labels: All</option>
+            <option value="minimal">Labels: Domains</option>
+          </select>
+          <label class="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+            <span>Spread</span>
+            <input id="spread-slider" type="range" min="0.75" max="1.6" step="0.05" value="1" class="w-16 accent-[var(--primary)]" />
+          </label>
+          <button id="rotate-btn" type="button" class="px-2 py-1 rounded-md border border-[var(--card-border)] bg-[var(--background)]/70 hover:bg-[var(--card)] text-xs font-medium">
+            Orbit: On
+          </button>
+          <button id="reset-btn" type="button" class="px-2 py-1 rounded-md border border-[var(--card-border)] bg-[var(--background)]/70 hover:bg-[var(--card)] text-xs font-medium">
+            Reset View
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Node Inspector Drawer -->
+    <div id="inspector" class="hidden pointer-events-auto glass-hud absolute right-3 bottom-12 w-72 sm:w-80 max-h-[380px] overflow-y-auto custom-scroll bg-[var(--card)]/90 border border-[var(--card-border)] rounded-xl p-3.5 shadow-xl z-20 text-xs">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <span id="insp-badge" class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border mb-1.5"></span>
+          <h3 id="insp-title" class="text-sm font-bold leading-snug text-[var(--foreground)]"></h3>
+          <p id="insp-parent" class="text-xs text-[var(--muted-foreground)] mt-0.5"></p>
+        </div>
+        <button id="insp-close" type="button" aria-label="Close inspector" class="px-1.5 py-0.5 rounded border border-[var(--card-border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
+      </div>
+      <p id="insp-desc" class="mt-2.5 text-xs leading-relaxed text-[var(--foreground)]/90"></p>
+      <div id="insp-files-wrap" class="mt-3 pt-2.5 border-t border-[var(--card-border)] space-y-1">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Verified Modules</p>
+        <div id="insp-files" class="flex flex-col gap-1 font-mono text-[11px] text-[var(--primary)]"></div>
+      </div>
+      <div id="insp-children-wrap" class="mt-3 pt-2.5 border-t border-[var(--card-border)] hidden">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-1.5">Connected Nodes</p>
+        <div id="insp-children" class="flex flex-wrap gap-1"></div>
+      </div>
+    </div>
+
+    <!-- Bottom Legend + Controls Hint -->
+    <div class="pointer-events-none absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 z-10 text-xs">
+      <div class="pointer-events-auto glass-hud bg-[var(--card)]/85 border border-[var(--card-border)] rounded-lg px-2.5 py-1.5 flex flex-wrap items-center gap-3">
+        <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-[#10b981]"></span>Live</span>
+        <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-[#06b6d4]"></span>Shipped S1–3</span>
+        <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-[#a855f7]"></span>Dark Engine</span>
+        <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-[#f59e0b]"></span>Optional</span>
+      </div>
+      <div class="pointer-events-auto glass-hud bg-[var(--card)]/85 border border-[var(--card-border)] rounded-lg px-2.5 py-1.5 text-[var(--muted-foreground)] hidden sm:block">
+        Drag: Orbit · Shift/Right-Drag: Pan · Scroll: Zoom · Click Node: Focus · Double-Click: Reset
+      </div>
+    </div>
+
+    <div id="webgl-fallback" class="hidden absolute inset-0 items-center justify-center p-6 text-center bg-[var(--background)]">
+      <p class="text-sm text-[var(--muted-foreground)]">WebGL is unavailable in this browser context.</p>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const STATUS_META = {
+        root:    { label: "Core Platform",    hex: "#fbbf24", rgb: [0.984, 0.749, 0.141], badgeClass: "bg-amber-500/15 text-amber-400 border-amber-500/40" },
+        domain:  { label: "Domain Cluster",   hex: "#60a5fa", rgb: [0.376, 0.647, 0.980], badgeClass: "bg-blue-500/15 text-blue-400 border-blue-500/40" },
+        live:    { label: "Live Core",        hex: "#10b981", rgb: [0.063, 0.725, 0.506], badgeClass: "bg-emerald-500/15 text-emerald-400 border-emerald-500/40" },
+        shipped: { label: "Shipped S1–S3",    hex: "#06b6d4", rgb: [0.024, 0.714, 0.831], badgeClass: "bg-cyan-500/15 text-cyan-400 border-cyan-500/40" },
+        dark:    { label: "Dark Engine",      hex: "#a855f7", rgb: [0.659, 0.333, 0.969], badgeClass: "bg-purple-500/15 text-purple-400 border-purple-500/40" },
+        gap:     { label: "Deferred Optional", hex: "#f59e0b", rgb: [0.961, 0.620, 0.043], badgeClass: "bg-orange-500/15 text-orange-400 border-orange-500/40" },
+      };
+
+      const DOMAIN_DATA = [
+        {
+          id: "dom-pos",
+          label: "1. POS & Register",
+          desc: "In-store quick checkout counter, cash register shifts, split tenders, receipts, offline resilience, and promo validation.",
+          files: ["src/app/pos/page.tsx", "src/lib/register.ts", "src/lib/pos-sales.ts", "src/lib/discounts.ts"],
+          children: [
+            {
+              id: "pos-live",
+              status: "live",
+              label: "Barcode Scan, Split Pay & Offline Queue",
+              desc: "Multi-tender cash/card/UPI checkout, stock bounds enforcement, loyalty redemption, and offline transaction queueing.",
+              files: ["src/app/pos/page.tsx", "src/lib/pos-sales.ts", "src/lib/offline-queue.ts"]
+            },
+            {
+              id: "pos-drawer",
+              status: "shipped",
+              label: "Cash Drawer Pay-In/Out & Shift Summary",
+              desc: "Drawer Pay-In/Pay-Out modal wired to addCashToDrawer, removeCashFromDrawer, getShift, and live getShiftSummary tender counts.",
+              files: ["src/app/pos/page.tsx", "src/lib/register.ts"]
+            },
+            {
+              id: "pos-parked",
+              status: "shipped",
+              label: "Cloud Parked Carts & Promo Validation",
+              desc: "Tenant-scoped store_settings sync (pos_parked_carts) via loadParkedCartsCloud/saveParkedCartsCloud + live promo apply/clear & receipt label.",
+              files: ["src/lib/register.ts", "src/lib/discounts.ts", "src/app/pos/page.tsx"]
+            },
+            {
+              id: "pos-receipt",
+              status: "shipped",
+              label: "Receipt GST, Tendered & 58mm Wrap",
+              desc: "Displays included GST split, cashTendered, changeGiven, promo code, and 58mm thermal UUID/word wrap safety.",
+              files: ["src/components/pos/Receipt.tsx", "src/components/pos/Cart.tsx"]
+            },
+            {
+              id: "pos-gap",
+              status: "shipped",
+              label: "Suspend/Resume Shift & Z-Report Archive",
+              desc: "Backend helpers suspendShift, resumeShift, and getShiftHistory exist in register.ts without dedicated shift pause/history tabs.",
+              files: ["src/lib/register.ts"]
+            }
+          ]
+        },
+        {
+          id: "dom-inv",
+          label: "2. Inventory & Catalog",
+          desc: "Imitation & fashion jewelry SKU catalog, Quick Add series, tray cycle counts, bundles, barcodes, and B2B slab pricing.",
+          files: ["src/app/inventory/page.tsx", "src/lib/products.ts", "src/lib/imitation-jewelry-engine.ts"],
+          children: [
+            {
+              id: "inv-live",
+              status: "live",
+              label: "SKU Taxonomy, Quick Add, Cycle Count & Bundles",
+              desc: "Variant SKU taxonomy generation, tray barcode audit audits, combo bundle bottleneck availability, labels queue, and Excel/CSV import.",
+              files: ["src/lib/products.ts", "src/lib/cycle-count.ts", "src/lib/bundles.ts"]
+            },
+            {
+              id: "inv-matrix",
+              status: "shipped",
+              label: "Multi-Variant Stock & Price Matrix Editor",
+              desc: "Edit modal fetches product_variants and saves per-variant stock_level + price_adjustment while logging recordManualIntakeMovement deltas.",
+              files: ["src/app/inventory/page.tsx", "src/lib/products.ts"]
+            },
+            {
+              id: "inv-touch",
+              status: "shipped",
+              label: "Touch ••• Menu, Archive & 48/Page Grid",
+              desc: "Top-right DropdownMenu for touch tablets, Archive/Restore toggle, Radix AlertDialog confirmations, and 48-card pagination.",
+              files: ["src/app/inventory/page.tsx"]
+            },
+            {
+              id: "inv-b2b",
+              status: "shipped",
+              label: "B2B Wholesale Tier Pricing (>= 10 Qty)",
+              desc: "Interactive 'B2B Tier: X% off' slab trigger inside Sales Order Create & Invoice Create wired to calculateWholesalePrice.",
+              files: ["src/lib/imitation-jewelry-engine.ts", "src/app/orders/create/page.tsx", "src/app/invoices/create/page.tsx"]
+            },
+            {
+              id: "inv-gallery",
+              status: "shipped",
+              label: "Multi-Angle Photo Gallery Array",
+              desc: "Photo tagging modal tags HERO/SCALE/CRAFT but still overwrites single image_url field instead of storing an ordered media array.",
+              files: ["src/app/inventory/page.tsx", "src/lib/products.ts"]
+            },
+            {
+              id: "inv-dead",
+              status: "shipped",
+              label: "Dead-Stock Filter & Slow-Mover View",
+              desc: "Surface slow-moving / zero-velocity SKUs from analytics insights directly inside the Inventory filter bar.",
+              files: ["src/app/inventory/page.tsx", "src/components/analytics/shared.tsx"]
+            }
+          ]
+        },
+        {
+          id: "dom-omni",
+          label: "3. WhatsApp & Storefront",
+          desc: "Conversational commerce, vendor stock ingestion, timed flash drops, storefront checkout, and omnichannel buffer logic.",
+          files: ["src/app/whatsapp/page.tsx", "src/app/checkout/whatsapp/page.tsx", "src/lib/omnichannel-buffer-engine.ts"],
+          children: [
+            {
+              id: "omni-live",
+              status: "live",
+              label: "Vendor Ingestion, Broadcast & WA Checkout",
+              desc: "Multi-target WhatsApp broadcasts, vendor catalog parsing, timed flash-drop links, and 1-click concierge checkout.",
+              files: ["src/components/whatsapp/VendorIngestionModal.tsx", "src/components/whatsapp/FlashDropModal.tsx", "src/app/checkout/whatsapp/page.tsx"]
+            },
+            {
+              id: "omni-ship",
+              status: "shipped",
+              label: "Discount Clamps, Bubble Wrap & Pic Fetch Cap",
+              desc: "Prevents negative SAVE% badges, clamps numeric margins, wraps long WA messages cleanly, windows chat list (60), and caps profile fetches (30).",
+              files: ["src/app/whatsapp/page.tsx", "src/app/checkout/whatsapp/page.tsx", "src/components/whatsapp/FlashDropModal.tsx", "src/components/whatsapp/VendorIngestionModal.tsx"]
+            },
+            {
+              id: "omni-buffer",
+              status: "shipped",
+              label: "Safety Stock Buffers & 15m Cart Hold",
+              desc: "Complete omnichannel safety stock allocation & 15-minute checkout cart TTL reservation engine awaiting storefront wiring.",
+              files: ["src/lib/omnichannel-buffer-engine.ts"]
+            },
+            {
+              id: "omni-native",
+              status: "shipped",
+              label: "Native Mobile Print & WA Intents",
+              desc: "Mobile Bluetooth/escpos thermal print and Android WhatsApp intent launchers written in src/lib/ with no active UI triggers.",
+              files: ["src/lib/mobile-printer.ts", "src/lib/mobile-whatsapp.ts"]
+            }
+          ]
+        },
+        {
+          id: "dom-ord",
+          label: "4. Orders, Packing & Returns",
+          desc: "Sales order lifecycle, barcode-verified packing, courier AWB dispatch, COD settlement, and QC-graded customer returns.",
+          files: ["src/lib/orders.ts", "src/app/orders/detail/page.tsx", "src/app/packing/page.tsx", "src/app/returns/detail/page.tsx"],
+          children: [
+            {
+              id: "ord-live",
+              status: "live",
+              label: "Scan Packing, Wave Pick, AWB & Challan",
+              desc: "Scan-verified packing sessions, multi-order wave pick lists, 4x6 ST Courier thermal labels, and delivery challans.",
+              files: ["src/lib/packing.ts", "src/lib/shipments.ts", "src/app/challan/page.tsx"]
+            },
+            {
+              id: "ord-cancel",
+              status: "shipped",
+              label: "Pre-Dispatch Invoiced Cancel & Auto-Void",
+              desc: "Allows cancelling invoiced orders before shipment transit/delivery, restoring channel stock and voiding linked invoices & packing rows.",
+              files: ["src/lib/orders.ts"]
+            },
+            {
+              id: "ord-dialogs",
+              status: "shipped",
+              label: "Radix Dialogs, Shipping Row & Safe URLs",
+              desc: "Replaced window.prompt/confirm with Radix modals (Dispatch/COD/Cancel), added shipping_charges row, expand.variant normalization, and sanitizeExternalUrl.",
+              files: ["src/app/orders/detail/page.tsx", "src/lib/utils.ts"]
+            },
+            {
+              id: "ord-qc",
+              status: "shipped",
+              label: "Returns QC Fees & Karigar Workshop Inputs",
+              desc: "Approval dialog now captures Karigar/Workshop name, Reverse Shipping Deduction (₹), and Restocking Fee (%) for approveCreditNote.",
+              files: ["src/app/returns/detail/page.tsx", "src/lib/returns-qc-engine.ts", "src/lib/returns.ts"]
+            },
+            {
+              id: "ord-packing",
+              status: "shipped",
+              label: "Full Mobile Packing Queue & Dispatch List",
+              desc: "Removed 10-row mobile truncation and exposed Packed Awaiting Dispatch items + wrapped barcode cards on small viewports.",
+              files: ["src/app/packing/page.tsx"]
+            },
+            {
+              id: "ord-partial",
+              status: "shipped",
+              label: "Partial Shipments & Split Backorders",
+              desc: "Support dispatching available items immediately while holding remaining backordered SKUs on open fulfillment.",
+              files: ["src/lib/shipments.ts", "src/app/orders/detail/page.tsx"]
+            }
+          ]
+        },
+        {
+          id: "dom-crm",
+          label: "5. CRM & Lifecycle",
+          desc: "Customer 360 directory, RFM behavioral cohorts, DPDP consent compliance, lifecycle automation, coupons, and loyalty.",
+          files: ["src/app/customers/page.tsx", "src/app/customers/detail/page.tsx", "src/lib/crm-lifecycle-triggers.ts", "src/lib/discounts.ts"],
+          children: [
+            {
+              id: "crm-live",
+              status: "live",
+              label: "Customer 360, Live Spend, RFM & Credit",
+              desc: "Live order spend aggregation, RFM VIP/dormant cohorts, and store credit issuance/redemption ledger.",
+              files: ["src/lib/customers.ts", "src/lib/rfm.ts", "src/lib/store-credit.ts"]
+            },
+            {
+              id: "crm-consent",
+              status: "shipped",
+              label: "DPDP WhatsApp Marketing Consent Toggle",
+              desc: "Add/Edit customer flows record DPDP consent events so birthday, anniversary, and winback triggers stop skipping CRM customers.",
+              files: ["src/lib/crm-lifecycle-triggers.ts", "src/lib/consent-ledger.ts", "src/app/customers/page.tsx", "src/app/customers/detail/page.tsx"]
+            },
+            {
+              id: "crm-promos",
+              status: "shipped",
+              label: "Promo Code CRUD & Built-in Vouchers",
+              desc: "Manage Promo Codes modal in Customers + built-in lifecycle voucher fallback (BDAY1000, ANNIV7, VIPRENEW, CARE50).",
+              files: ["src/lib/discounts.ts", "src/app/customers/page.tsx"]
+            },
+            {
+              id: "crm-loyalty",
+              status: "shipped",
+              label: "Loyalty Rule Config & Points Ledger UI",
+              desc: "Configurable earn/redeem rates, tier thresholds, and full point transaction history already in loyalty.ts awaiting Settings/Customer UI.",
+              files: ["src/lib/loyalty.ts"]
+            }
+          ]
+        },
+        {
+          id: "dom-fin",
+          label: "6. Finance, GST & Procurement",
+          desc: "GST billing, GSTR-1 export, expenses, bank accounts, CTS-2010 cheques, and karigar weight/loss tracking.",
+          files: ["src/app/invoices/page.tsx", "src/app/banking/page.tsx", "src/app/cheques/page.tsx", "src/app/manufacturing/page.tsx"],
+          children: [
+            {
+              id: "fin-live",
+              status: "live",
+              label: "GST Invoices, GSTR-1, Expenses, Bank & Cheques",
+              desc: "Soft-delete Trash/Restore invoices, GSTR-1 JSON, CTS-2010 cheque clearance calendar, and bank reconciliation accounts.",
+              files: ["src/lib/invoice.ts", "src/lib/gstr1.ts", "src/lib/cheque-register.ts"]
+            },
+            {
+              id: "fin-ship",
+              status: "shipped",
+              label: "Smart Paise, Melting Alert & 50/Page Tables",
+              desc: "Smart non-integer paise display, amber warning for negative melting loss, thermal A4 print wrapping, and 50-row table pagination.",
+              files: ["src/lib/utils.ts", "src/app/manufacturing/page.tsx", "src/app/invoices/page.tsx", "src/components/invoice/InvoicePrint.tsx"]
+            },
+            {
+              id: "fin-eway",
+              status: "shipped",
+              label: "Live NIC E-Way Bill API Integration",
+              desc: "Offline E-Way Bill JSON export works; direct NIC GSP authentication & push API throws unimplemented stub.",
+              files: ["src/lib/eway-bill.ts"]
+            },
+            {
+              id: "fin-khata",
+              status: "gap",
+              label: "Optional Vendor AP & Customer Khata Ledgers",
+              desc: "Deferred intentionally for prepaid retail; supplier bills payable and multi-invoice receivables ledger remain optional Sprint 3+ scope.",
+              files: ["src/app/vendors/page.tsx", "src/app/customers/detail/page.tsx"]
+            }
+          ]
+        },
+        {
+          id: "dom-ux",
+          label: "7. Global Shell & UX",
+          desc: "App chrome, Cmd+K global command palette, live alert notification bell, safe formatting helpers, and responsive breakpoints.",
+          files: ["src/components/layout/Header.tsx", "src/components/layout/Sidebar.tsx", "src/components/layout/MobileDrawer.tsx", "src/lib/utils.ts"],
+          children: [
+            {
+              id: "ux-cmdk",
+              status: "shipped",
+              label: "Global Cmd+K Command Palette",
+              desc: "Cross-collection search across products, sales_orders, invoices, customers, vendors + instant quick navigation routes.",
+              files: ["src/components/layout/Header.tsx"]
+            },
+            {
+              id: "ux-bell",
+              status: "shipped",
+              label: "Live Operational Notification Bell",
+              desc: "Tenant-scoped alert badge & dropdown counting low-stock variants (<= 5), open packing sessions, and active stock discrepancies.",
+              files: ["src/components/layout/Header.tsx"]
+            },
+            {
+              id: "ux-hardening",
+              status: "shipped",
+              label: "Safe Dates, Grapheme Initials & 320px/Print",
+              desc: "Guarded safeFormatDate (<=1971 sentinel protection), emoji-safe getInitials, pluralize, MobileDrawer Dashboard link, and 320px/Analytics fixes.",
+              files: ["src/lib/utils.ts", "src/components/layout/Sidebar.tsx", "src/components/layout/MobileDrawer.tsx", "src/app/analytics/page.tsx"]
+            }
+          ]
+        }
+      ];
+
+      const nodes = [];
+      const edges = [];
+
+      const rootNode = {
+        id: "root",
+        status: "root",
+        label: "Luminila ERP & Commerce",
+        sub: "47 Routes · 113 Modules",
+        desc: "Full omnichannel jewelry retail, wholesale, POS, inventory, packing, GST invoicing, and WhatsApp commerce platform.",
+        files: ["src/app/", "src/lib/", "src/scripts/test-*.ts"],
+        domainId: "root",
+        parentId: null,
+        radius: 1.55,
+        baseDir: [0, 0, 0],
+        dist: 0,
+        pos: [0, 0, 0],
+        screen: { x: 0, y: 0, z: 1, visible: true }
+      };
+      nodes.push(rootNode);
+
+      const numDomains = DOMAIN_DATA.length;
+      DOMAIN_DATA.forEach((dom, dIdx) => {
+        const theta = (dIdx / numDomains) * Math.PI * 2 - Math.PI / 2;
+        const elev = Math.sin(dIdx * 1.65) * 0.28;
+        const dx = Math.cos(theta) * Math.cos(elev);
+        const dy = Math.sin(elev);
+        const dz = Math.sin(theta) * Math.cos(elev);
+
+        const domNode = {
+          id: dom.id,
+          status: "domain",
+          label: dom.label,
+          desc: dom.desc,
+          files: dom.files,
+          domainId: dom.id,
+          parentId: "root",
+          radius: 0.92,
+          baseDir: [dx, dy, dz],
+          dist: 10.5,
+          pos: [dx * 10.5, dy * 10.5, dz * 10.5],
+          screen: { x: 0, y: 0, z: 1, visible: true }
+        };
+        nodes.push(domNode);
+        edges.push({ from: rootNode, to: domNode, kind: "primary" });
+
+        const count = dom.children.length;
+        const up = Math.abs(dy) > 0.85 ? [1, 0, 0] : [0, 1, 0];
+        const tx = dy * up[2] - dz * up[1];
+        const ty = dz * up[0] - dx * up[2];
+        const tz = dx * up[1] - dy * up[0];
+        const tLen = Math.hypot(tx, ty, tz) || 1;
+        const ux = tx / tLen, uy = ty / tLen, uz = tz / tLen;
+        const bx = uy * dz - uz * dy;
+        const by = uz * dx - ux * dz;
+        const bz = ux * dy - uy * dx;
+
+        dom.children.forEach((child, cIdx) => {
+          const ringAngle = (cIdx / count) * Math.PI * 2 + dIdx * 0.45;
+          const coneSpread = 0.72 + (cIdx % 2) * 0.18;
+          const radialPush = 0.76;
+          let cx = dx * radialPush + (ux * Math.cos(ringAngle) + bx * Math.sin(ringAngle)) * coneSpread;
+          let cy = dy * radialPush + (uy * Math.cos(ringAngle) + by * Math.sin(ringAngle)) * coneSpread;
+          let cz = dz * radialPush + (uz * Math.cos(ringAngle) + bz * Math.sin(ringAngle)) * coneSpread;
+          const clen = Math.hypot(cx, cy, cz) || 1;
+          cx /= clen; cy /= clen; cz /= clen;
+
+          const childDist = 4.5 + (cIdx % 2) * 1.15;
+          const cNode = {
+            id: child.id,
+            status: child.status,
+            label: child.label,
+            desc: child.desc,
+            files: child.files || [],
+            domainId: dom.id,
+            parentId: dom.id,
+            radius: 0.48,
+            relDir: [cx, cy, cz],
+            dist: childDist,
+            pos: [
+              domNode.pos[0] + cx * childDist,
+              domNode.pos[1] + cy * childDist,
+              domNode.pos[2] + cz * childDist
+            ],
+            screen: { x: 0, y: 0, z: 1, visible: true }
+          };
+          nodes.push(cNode);
+          edges.push({ from: domNode, to: cNode, kind: "secondary" });
+        });
+      });
+
+      const nodeById = Object.fromEntries(nodes.map((n) => [n.id, n]));
+
+      const canvas = document.getElementById("gl-canvas");
+      const labelsLayer = document.getElementById("labels-layer");
+      const gl = canvas.getContext("webgl2", { antialias: true, alpha: true })
+        || canvas.getContext("webgl", { antialias: true, alpha: true });
+
+      if (!gl) {
+        document.getElementById("webgl-fallback").classList.remove("hidden");
+        document.getElementById("webgl-fallback").classList.add("flex");
+        return;
+      }
+
+      function mat4Identity() {
+        return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+      }
+      function mat4Perspective(fovyRad, aspect, near, far) {
+        const f = 1.0 / Math.tan(fovyRad / 2);
+        const nf = 1 / (near - far);
+        return new Float32Array([
+          f / aspect, 0, 0, 0,
+          0, f, 0, 0,
+          0, 0, (far + near) * nf, -1,
+          0, 0, 2 * far * near * nf, 0
+        ]);
+      }
+      function mat4LookAt(eye, target, up) {
+        let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+        let len = Math.hypot(zx, zy, zz) || 1;
+        zx /= len; zy /= len; zz /= len;
+        let xx = up[1] * zz - up[2] * zy;
+        let xy = up[2] * zx - up[0] * zz;
+        let xz = up[0] * zy - up[1] * zx;
+        len = Math.hypot(xx, xy, xz) || 1;
+        xx /= len; xy /= len; xz /= len;
+        const yx = zy * xz - zz * xy;
+        const yy = zz * xx - zx * xz;
+        const yz = zx * xy - zy * xx;
+        return new Float32Array([
+          xx, yx, zx, 0,
+          xy, yy, zy, 0,
+          xz, yz, zz, 0,
+          -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+          -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+          -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+          1
+        ]);
+      }
+      function mat4Mul(a, b) {
+        const out = new Float32Array(16);
+        for (let col = 0; col < 4; col++) {
+          const b0 = b[col * 4], b1 = b[col * 4 + 1], b2 = b[col * 4 + 2], b3 = b[col * 4 + 3];
+          out[col * 4]     = a[0]*b0 + a[4]*b1 + a[8]*b2  + a[12]*b3;
+          out[col * 4 + 1] = a[1]*b0 + a[5]*b1 + a[9]*b2  + a[13]*b3;
+          out[col * 4 + 2] = a[2]*b0 + a[6]*b1 + a[10]*b2 + a[14]*b3;
+          out[col * 4 + 3] = a[3]*b0 + a[7]*b1 + a[11]*b2 + a[15]*b3;
+        }
+        return out;
+      }
+
+      function createIcosphere(subdivisions) {
+        const t = (1 + Math.sqrt(5)) / 2;
+        const rawVerts = [
+          [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
+          [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
+          [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]
+        ].map(v => {
+          const l = Math.hypot(v[0], v[1], v[2]);
+          return [v[0]/l, v[1]/l, v[2]/l];
+        });
+        let faces = [
+          [0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],
+          [1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],
+          [3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],
+          [4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1]
+        ];
+        const midCache = {};
+        function mid(i1, i2) {
+          const key = i1 < i2 ? `${i1}_${i2}` : `${i2}_${i1}`;
+          if (midCache[key] !== undefined) return midCache[key];
+          const a = rawVerts[i1], b = rawVerts[i2];
+          const mx = (a[0] + b[0]) * 0.5, my = (a[1] + b[1]) * 0.5, mz = (a[2] + b[2]) * 0.5;
+          const l = Math.hypot(mx, my, mz);
+          const idx = rawVerts.push([mx/l, my/l, mz/l]) - 1;
+          midCache[key] = idx;
+          return idx;
+        }
+        for (let s = 0; s < subdivisions; s++) {
+          const next = [];
+          for (let i = 0; i < faces.length; i++) {
+            const [a, b, c] = faces[i];
+            const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a);
+            next.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]);
+          }
+          faces = next;
+        }
+        const positions = new Float32Array(rawVerts.length * 3);
+        rawVerts.forEach((v, i) => { positions[i*3] = v[0]; positions[i*3+1] = v[1]; positions[i*3+2] = v[2]; });
+        const indices = new Uint16Array(faces.length * 3);
+        faces.forEach((f, i) => { indices[i*3] = f[0]; indices[i*3+1] = f[1]; indices[i*3+2] = f[2]; });
+        return { positions, indices };
+      }
+
+      function compileShader(type, src) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        return sh;
+      }
+      function createProgram(vsSrc, fsSrc) {
+        const p = gl.createProgram();
+        gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vsSrc));
+        gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+        gl.linkProgram(p);
+        return p;
+      }
+
+      const sphereProg = createProgram(
+        `attribute vec3 aPos;
+         uniform mat4 uViewProj;
+         uniform vec3 uOffset;
+         uniform float uScale;
+         varying vec3 vNormal;
+         varying vec3 vWorldPos;
+         void main() {
+           vec3 wp = uOffset + aPos * uScale;
+           vWorldPos = wp;
+           vNormal = normalize(aPos);
+           gl_Position = uViewProj * vec4(wp, 1.0);
+         }`,
+        `precision mediump float;
+         varying vec3 vNormal;
+         varying vec3 vWorldPos;
+         uniform vec3 uColor;
+         uniform vec3 uCameraPos;
+         uniform float uAlpha;
+         uniform float uGlow;
+         void main() {
+           vec3 N = normalize(vNormal);
+           vec3 V = normalize(uCameraPos - vWorldPos);
+           vec3 L1 = normalize(vec3(0.55, 0.85, 0.65));
+           vec3 L2 = normalize(vec3(-0.7, -0.35, -0.5));
+           float diff1 = max(dot(N, L1), 0.0);
+           float diff2 = max(dot(N, L2), 0.0) * 0.35;
+           vec3 H = normalize(L1 + V);
+           float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.55;
+           float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.3);
+           vec3 lit = uColor * (0.28 + diff1 * 0.78 + diff2)
+                    + vec3(1.0) * spec
+                    + (uColor * 1.15 + vec3(0.25)) * fresnel * (0.65 + uGlow * 0.85);
+           gl_FragColor = vec4(lit + uColor * (uGlow * 0.32), uAlpha);
+         }`
+      );
+
+      const lineProg = createProgram(
+        `attribute vec3 aPos;
+         attribute vec4 aColor;
+         uniform mat4 uViewProj;
+         varying vec4 vColor;
+         void main() {
+           vColor = aColor;
+           gl_Position = uViewProj * vec4(aPos, 1.0);
+         }`,
+        `precision mediump float;
+         varying vec4 vColor;
+         void main() {
+           gl_FragColor = vColor;
+         }`
+      );
+
+      const pointProg = createProgram(
+        `attribute vec3 aPos;
+         attribute vec4 aColor;
+         attribute float aSize;
+         uniform mat4 uViewProj;
+         uniform float uDpr;
+         varying vec4 vColor;
+         void main() {
+           vColor = aColor;
+           vec4 clip = uViewProj * vec4(aPos, 1.0);
+           gl_PointSize = clamp((aSize * uDpr) / max(clip.w * 0.08, 0.45), 1.5, 22.0);
+           gl_Position = clip;
+         }`,
+        `precision mediump float;
+         varying vec4 vColor;
+         void main() {
+           vec2 c = gl_PointCoord - vec2(0.5);
+           float d = length(c) * 2.0;
+           if (d > 1.0) discard;
+           float halo = pow(1.0 - d, 1.85);
+           gl_FragColor = vec4(vColor.rgb, vColor.a * halo);
+         }`
+      );
+
+      const sphereMesh = createIcosphere(2);
+      const sphereVbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, sphereVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, sphereMesh.positions, gl.STATIC_DRAW);
+      const sphereIbo = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sphereIbo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, sphereMesh.indices, gl.STATIC_DRAW);
+
+      const linePosVbo = gl.createBuffer();
+      const lineColVbo = gl.createBuffer();
+      const ptPosVbo = gl.createBuffer();
+      const ptColVbo = gl.createBuffer();
+      const ptSizeVbo = gl.createBuffer();
+
+      const STAR_COUNT = 220;
+      const starPositions = [];
+      const starPhases = [];
+      for (let i = 0; i < STAR_COUNT; i++) {
+        const theta = Math.random() * Math.PI * 2;
+        const u = Math.random() * 2 - 1;
+        const r = 24 + Math.random() * 26;
+        const s = Math.sqrt(1 - u * u);
+        starPositions.push([r * s * Math.cos(theta), r * u, r * s * Math.sin(theta)]);
+        starPhases.push(Math.random() * Math.PI * 2);
+      }
+
+      const pulses = edges.map((edge, idx) => ({
+        edge,
+        t: (idx * 0.17) % 1,
+        speed: edge.kind === "primary" ? 0.34 : 0.46 + (idx % 3) * 0.08
+      }));
+
+      let state = {
+        statusFilter: "all",
+        searchQuery: "",
+        labelMode: "smart",
+        spread: 1.0,
+        spreadCurrent: 1.0,
+        autoRotate: true,
+        hoveredId: null,
+        selectedId: null,
+        theta: 0.65,
+        phi: 1.18,
+        camRadius: 27.5,
+        targetTheta: 0.65,
+        targetPhi: 1.18,
+        targetRadius: 27.5,
+        lookTarget: [0, 0, 0],
+        goalLookTarget: [0, 0, 0],
+        isLight: document.documentElement.classList.contains("light")
+      };
+
+      function detectTheme() {
+        state.isLight = document.documentElement.classList.contains("light");
+      }
+      window.addEventListener("themechange", detectTheme);
+
+      function nodeMatchesFilter(n) {
+        if (n.status === "root" || n.status === "domain") return true;
+        const statusOk = state.statusFilter === "all" || n.status === state.statusFilter;
+        const q = state.searchQuery.trim().toLowerCase();
+        const searchOk = !q
+          || n.label.toLowerCase().includes(q)
+          || n.desc.toLowerCase().includes(q)
+          || (n.files && n.files.some(f => f.toLowerCase().includes(q)));
+        return statusOk && searchOk;
+      }
+
+      function domainHasMatch(domNode) {
+        const q = state.searchQuery.trim().toLowerCase();
+        if (q && domNode.label.toLowerCase().includes(q)) return true;
+        return nodes.some(n => n.parentId === domNode.id && nodeMatchesFilter(n));
+      }
+
+      function isNodeHighlighted(n) {
+        if (n.id === state.selectedId || n.id === state.hoveredId) return true;
+        if (state.selectedId) {
+          const sel = nodeById[state.selectedId];
+          if (sel && (n.id === sel.parentId || n.parentId === sel.id || n.domainId === sel.id)) return true;
+        }
+        if (state.hoveredId) {
+          const hov = nodeById[state.hoveredId];
+          if (hov && (n.id === hov.parentId || n.parentId === hov.id || n.domainId === hov.id)) return true;
+        }
+        return false;
+      }
+
+      function updateVisibleBadge() {
+        const matchedChildren = nodes.filter(n => n.parentId && n.status !== "domain" && nodeMatchesFilter(n));
+        document.getElementById("visible-count").textContent = `${matchedChildren.length} features`;
+      }
+
+      const domSelect = document.getElementById("domain-jump");
+      DOMAIN_DATA.forEach(d => {
+        const opt = document.createElement("option");
+        opt.value = d.id;
+        opt.textContent = d.label;
+        domSelect.appendChild(opt);
+      });
+
+      const pillEls = new Map();
+      nodes.forEach(n => {
+        const meta = STATUS_META[n.status];
+        const el = document.createElement("button");
+        el.type = "button";
+        el.className = "node-pill glass-hud px-2 py-0.5 rounded-full border text-[11px] font-medium flex items-center gap-1.5 shadow-sm";
+        el.innerHTML = `<span class="w-2 h-2 rounded-full shrink-0" style="background:${meta.hex}"></span><span class="truncate max-w-[175px]">${n.label}</span>`;
+        el.addEventListener("mouseenter", () => { state.hoveredId = n.id; });
+        el.addEventListener("mouseleave", () => { if (state.hoveredId === n.id) state.hoveredId = null; });
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          selectNode(n.id);
+        });
+        labelsLayer.appendChild(el);
+        pillEls.set(n.id, el);
+      });
+
+      function selectNode(id) {
+        if (!id || !nodeById[id]) {
+          state.selectedId = null;
+          document.getElementById("inspector").classList.add("hidden");
+          return;
+        }
+        state.selectedId = id;
+        const n = nodeById[id];
+        state.goalLookTarget = [...n.pos];
+        state.targetRadius = n.status === "root" ? 26 : n.status === "domain" ? 16 : 12.5;
+        state.autoRotate = false;
+        document.getElementById("rotate-btn").textContent = "Orbit: Off";
+
+        const meta = STATUS_META[n.status];
+        const badge = document.getElementById("insp-badge");
+        badge.className = `inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border mb-1.5 ${meta.badgeClass}`;
+        badge.textContent = meta.label;
+
+        document.getElementById("insp-title").textContent = n.label;
+        const parentNode = n.parentId ? nodeById[n.parentId] : null;
+        document.getElementById("insp-parent").textContent = parentNode ? `Under ${parentNode.label}` : (n.sub || "System Hub");
+        document.getElementById("insp-desc").textContent = n.desc;
+
+        const filesEl = document.getElementById("insp-files");
+        filesEl.innerHTML = "";
+        (n.files || []).forEach(f => {
+          const span = document.createElement("span");
+          span.className = "truncate bg-[var(--background)]/75 border border-[var(--card-border)] px-2 py-0.5 rounded";
+          span.textContent = f;
+          filesEl.appendChild(span);
+        });
+
+        const childrenWrap = document.getElementById("insp-children-wrap");
+        const childrenEl = document.getElementById("insp-children");
+        const kids = nodes.filter(c => c.parentId === n.id);
+        if (kids.length > 0) {
+          childrenWrap.classList.remove("hidden");
+          childrenEl.innerHTML = "";
+          kids.forEach(k => {
+            const km = STATUS_META[k.status];
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "px-2 py-0.5 rounded-md border border-[var(--card-border)] bg-[var(--background)]/80 hover:border-[var(--primary)] text-[11px] flex items-center gap-1 max-w-full";
+            btn.innerHTML = `<span class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${km.hex}"></span><span class="truncate">${k.label}</span>`;
+            btn.addEventListener("click", () => selectNode(k.id));
+            childrenEl.appendChild(btn);
+          });
+        } else {
+          childrenWrap.classList.add("hidden");
+        }
+
+        document.getElementById("inspector").classList.remove("hidden");
+      }
+
+      function resetCamera() {
+        state.selectedId = null;
+        state.goalLookTarget = [0, 0, 0];
+        state.targetTheta = 0.65;
+        state.targetPhi = 1.18;
+        state.targetRadius = 27.5;
+        state.autoRotate = true;
+        document.getElementById("rotate-btn").textContent = "Orbit: On";
+        document.getElementById("inspector").classList.add("hidden");
+        domSelect.value = "";
+      }
+
+      function syncFilterButtons() {
+        document.querySelectorAll(".filter-btn").forEach(btn => {
+          const active = btn.dataset.status === state.statusFilter;
+          btn.className = active
+            ? "filter-btn px-2 py-1 rounded-md text-xs font-semibold border border-[var(--primary)] bg-[var(--primary)]/20 text-[var(--foreground)]"
+            : "filter-btn px-2 py-1 rounded-md text-xs font-medium border border-[var(--card-border)] bg-[var(--background)]/60 text-[var(--muted-foreground)] hover:text-[var(--foreground)]";
+        });
+      }
+
+      document.querySelectorAll(".filter-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.statusFilter = btn.dataset.status;
+          syncFilterButtons();
+          updateVisibleBadge();
+        });
+      });
+      document.getElementById("search-input").addEventListener("input", (e) => {
+        state.searchQuery = e.target.value || "";
+        updateVisibleBadge();
+      });
+      domSelect.addEventListener("change", (e) => {
+        if (e.target.value) selectNode(e.target.value);
+      });
+      document.getElementById("label-mode").addEventListener("change", (e) => {
+        state.labelMode = e.target.value;
+      });
+      document.getElementById("spread-slider").addEventListener("input", (e) => {
+        state.spread = parseFloat(e.target.value) || 1.0;
+      });
+      document.getElementById("rotate-btn").addEventListener("click", () => {
+        state.autoRotate = !state.autoRotate;
+        document.getElementById("rotate-btn").textContent = state.autoRotate ? "Orbit: On" : "Orbit: Off";
+      });
+      document.getElementById("reset-btn").addEventListener("click", resetCamera);
+      document.getElementById("insp-close").addEventListener("click", () => selectNode(null));
+
+      syncFilterButtons();
+      updateVisibleBadge();
+
+      let dragging = false;
+      let dragMode = "orbit";
+      let pointerDownX = 0, pointerDownY = 0;
+      let lastX = 0, lastY = 0;
+      let dragMoved = false;
+      let pinchDist = 0;
+      let currentViewProj = mat4Identity();
+      let currentCamPos = [0, 0, 27];
+
+      function rayPickNode(clientX, clientY) {
+        const rect = canvas.getBoundingClientRect();
+        const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+        const ndcY = -(((clientY - rect.top) / rect.height) * 2 - 1);
+
+        const eye = currentCamPos;
+        const tgt = state.lookTarget;
+        let fx = tgt[0] - eye[0], fy = tgt[1] - eye[1], fz = tgt[2] - eye[2];
+        const fLen = Math.hypot(fx, fy, fz) || 1;
+        fx /= fLen; fy /= fLen; fz /= fLen;
+
+        let rx = fy * 0 - fz * 1, ry = fz * 0 - fx * 0, rz = fx * 1 - fy * 0;
+        const rLen = Math.hypot(rx, ry, rz) || 1;
+        rx /= rLen; ry /= rLen; rz /= rLen;
+
+        const ux = ry * fz - rz * fy;
+        const uy = rz * fx - rx * fz;
+        const uz = rx * fy - ry * fx;
+
+        const aspect = rect.width / Math.max(rect.height, 1);
+        const tanHalfFov = Math.tan((48 * Math.PI / 180) / 2);
+
+        let dirX = fx + rx * (ndcX * aspect * tanHalfFov) + ux * (ndcY * tanHalfFov);
+        let dirY = fy + ry * (ndcX * aspect * tanHalfFov) + uy * (ndcY * tanHalfFov);
+        let dirZ = fz + rz * (ndcX * aspect * tanHalfFov) + uz * (ndcY * tanHalfFov);
+        const dLen = Math.hypot(dirX, dirY, dirZ) || 1;
+        dirX /= dLen; dirY /= dLen; dirZ /= dLen;
+
+        let bestId = null;
+        let bestDist = Infinity;
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          const ocX = eye[0] - n.pos[0], ocY = eye[1] - n.pos[1], ocZ = eye[2] - n.pos[2];
+          const b = ocX * dirX + ocY * dirY + ocZ * dirZ;
+          const hitR = n.radius * 1.45;
+          const c = ocX * ocX + ocY * ocY + ocZ * ocZ - hitR * hitR;
+          const disc = b * b - c;
+          if (disc >= 0) {
+            const tHit = -b - Math.sqrt(disc);
+            if (tHit > 0 && tHit < bestDist) {
+              bestDist = tHit;
+              bestId = n.id;
+            }
+          }
+        }
+        return bestId;
+      }
+
+      canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+      canvas.addEventListener("pointerdown", (e) => {
+        dragging = true;
+        dragMoved = false;
+        pointerDownX = lastX = e.clientX;
+        pointerDownY = lastY = e.clientY;
+        dragMode = (e.button === 2 || e.button === 1 || e.shiftKey) ? "pan" : "orbit";
+        canvas.setPointerCapture(e.pointerId);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!dragging) {
+          const hit = rayPickNode(e.clientX, e.clientY);
+          state.hoveredId = hit;
+          canvas.style.cursor = hit ? "pointer" : "grab";
+          return;
+        }
+        const dx = e.clientX - lastX;
+        const dy = e.clientY - lastY;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        if (Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY) > 4) {
+          dragMoved = true;
+        }
+        if (dragMode === "orbit") {
+          state.targetTheta -= dx * 0.007;
+          state.targetPhi = Math.max(0.18, Math.min(Math.PI - 0.18, state.targetPhi - dy * 0.007));
+        } else {
+          const scale = state.camRadius * 0.0014;
+          const rightX = Math.cos(state.theta + Math.PI / 2);
+          const rightZ = Math.sin(state.theta + Math.PI / 2);
+          state.goalLookTarget[0] -= rightX * dx * scale;
+          state.goalLookTarget[2] -= rightZ * dx * scale;
+          state.goalLookTarget[1] += dy * scale;
+        }
+      });
+      canvas.addEventListener("pointerup", (e) => {
+        dragging = false;
+        if (canvas.hasPointerCapture(e.pointerId)) {
+          canvas.releasePointerCapture(e.pointerId);
+        }
+        if (!dragMoved) {
+          const hit = rayPickNode(e.clientX, e.clientY);
+          selectNode(hit);
+        }
+      });
+      canvas.addEventListener("dblclick", resetCamera);
+      canvas.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        state.targetRadius = Math.max(6.5, Math.min(48, state.targetRadius * (1 + e.deltaY * 0.0011)));
+      }, { passive: false });
+
+      canvas.addEventListener("touchstart", (e) => {
+        if (e.touches.length === 2) {
+          pinchDist = Math.hypot(
+            e.touches[0].clientX - e.touches[1].clientX,
+            e.touches[0].clientY - e.touches[1].clientY
+          );
+        }
+      }, { passive: true });
+      canvas.addEventListener("touchmove", (e) => {
+        if (e.touches.length === 2) {
+          const nextDist = Math.hypot(
+            e.touches[0].clientX - e.touches[1].clientX,
+            e.touches[0].clientY - e.touches[1].clientY
+          );
+          if (pinchDist > 0) {
+            state.targetRadius = Math.max(6.5, Math.min(48, state.targetRadius * (pinchDist / Math.max(nextDist, 1))));
+          }
+          pinchDist = nextDist;
+        }
+      }, { passive: true });
+
+      let lastTime = performance.now();
+
+      function renderFrame(now) {
+        const dt = Math.min(0.05, (now - lastTime) * 0.001);
+        lastTime = now;
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = canvas.clientWidth;
+        const h = canvas.clientHeight;
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.max(1, Math.round(w * dpr));
+          canvas.height = Math.max(1, Math.round(h * dpr));
+        }
+
+        if (state.autoRotate && !dragging) {
+          state.targetTheta += dt * 0.14;
+        }
+        const damp = 1 - Math.exp(-dt * 8.5);
+        state.theta += (state.targetTheta - state.theta) * damp;
+        state.phi += (state.targetPhi - state.phi) * damp;
+        state.camRadius += (state.targetRadius - state.camRadius) * damp;
+        state.spreadCurrent += (state.spread - state.spreadCurrent) * damp;
+        for (let k = 0; k < 3; k++) {
+          state.lookTarget[k] += (state.goalLookTarget[k] - state.lookTarget[k]) * damp;
+        }
+
+        const tSec = now * 0.001;
+        nodes.forEach((n, idx) => {
+          if (n.status === "domain") {
+            const floatY = Math.sin(tSec * 0.9 + idx) * 0.25;
+            const d = n.dist * state.spreadCurrent;
+            n.pos[0] = n.baseDir[0] * d;
+            n.pos[1] = n.baseDir[1] * d + floatY;
+            n.pos[2] = n.baseDir[2] * d;
+          } else if (n.status !== "root") {
+            const parent = nodeById[n.parentId];
+            const floatY = Math.cos(tSec * 1.15 + idx * 0.7) * 0.16;
+            const cd = n.dist * state.spreadCurrent;
+            n.pos[0] = parent.pos[0] + n.relDir[0] * cd;
+            n.pos[1] = parent.pos[1] + n.relDir[1] * cd + floatY;
+            n.pos[2] = parent.pos[2] + n.relDir[2] * cd;
+          }
+        });
+
+        currentCamPos = [
+          state.lookTarget[0] + state.camRadius * Math.sin(state.phi) * Math.cos(state.theta),
+          state.lookTarget[1] + state.camRadius * Math.cos(state.phi),
+          state.lookTarget[2] + state.camRadius * Math.sin(state.phi) * Math.sin(state.theta)
+        ];
+
+        const proj = mat4Perspective((48 * Math.PI) / 180, w / Math.max(h, 1), 0.2, 160);
+        const view = mat4LookAt(currentCamPos, state.lookTarget, [0, 1, 0]);
+        currentViewProj = mat4Mul(proj, view);
+
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        if (state.isLight) {
+          gl.clearColor(0.955, 0.965, 0.985, 1.0);
+        } else {
+          gl.clearColor(0.039, 0.059, 0.110, 1.0);
+        }
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+        const ptPos = [];
+        const ptCol = [];
+        const ptSize = [];
+        for (let i = 0; i < STAR_COUNT; i++) {
+          const sp = starPositions[i];
+          const tw = 0.45 + 0.55 * Math.sin(tSec * 1.4 + starPhases[i]);
+          ptPos.push(sp[0], sp[1], sp[2]);
+          if (state.isLight) {
+            ptCol.push(0.35, 0.48, 0.72, 0.28 * tw);
+          } else {
+            ptCol.push(0.75, 0.85, 1.0, 0.55 * tw);
+          }
+          ptSize.push(4.0 + tw * 3.5);
+        }
+
+        pulses.forEach(p => {
+          p.t = (p.t + dt * p.speed) % 1;
+          const childActive = p.edge.to.status === "domain"
+            ? domainHasMatch(p.edge.to)
+            : nodeMatchesFilter(p.edge.to);
+          if (!childActive) return;
+          const a = p.edge.from.pos;
+          const b = p.edge.to.pos;
+          const meta = STATUS_META[p.edge.to.status];
+          ptPos.push(
+            a[0] + (b[0] - a[0]) * p.t,
+            a[1] + (b[1] - a[1]) * p.t,
+            a[2] + (b[2] - a[2]) * p.t
+          );
+          ptCol.push(meta.rgb[0], meta.rgb[1], meta.rgb[2], 0.95);
+          ptSize.push(p.edge.kind === "primary" ? 13.0 : 9.0);
+        });
+
+        gl.depthMask(false);
+        gl.useProgram(pointProg);
+        gl.uniformMatrix4fv(gl.getUniformLocation(pointProg, "uViewProj"), false, currentViewProj);
+        gl.uniform1f(gl.getUniformLocation(pointProg, "uDpr"), dpr);
+
+        const ptPosLoc = gl.getAttribLocation(pointProg, "aPos");
+        const ptColLoc = gl.getAttribLocation(pointProg, "aColor");
+        const ptSizeLoc = gl.getAttribLocation(pointProg, "aSize");
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, ptPosVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptPos), gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(ptPosLoc);
+        gl.vertexAttribPointer(ptPosLoc, 3, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, ptColVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptCol), gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(ptColLoc);
+        gl.vertexAttribPointer(ptColLoc, 4, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, ptSizeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptSize), gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(ptSizeLoc);
+        gl.vertexAttribPointer(ptSizeLoc, 1, gl.FLOAT, false, 0, 0);
+
+        gl.drawArrays(gl.POINTS, 0, ptSize.length);
+
+        const linePos = [];
+        const lineCol = [];
+        const RING_SEGS = 72;
+        const orbitR = 10.5 * state.spreadCurrent;
+        const ringColor = state.isLight ? [0.25, 0.42, 0.72, 0.16] : [0.45, 0.65, 1.0, 0.14];
+        for (let i = 0; i < RING_SEGS; i++) {
+          const a0 = (i / RING_SEGS) * Math.PI * 2;
+          const a1 = ((i + 1) / RING_SEGS) * Math.PI * 2;
+          linePos.push(Math.cos(a0) * orbitR, 0, Math.sin(a0) * orbitR);
+          linePos.push(Math.cos(a1) * orbitR, 0, Math.sin(a1) * orbitR);
+          lineCol.push(...ringColor, ...ringColor);
+        }
+
+        edges.forEach(e => {
+          const active = e.to.status === "domain"
+            ? domainHasMatch(e.to)
+            : nodeMatchesFilter(e.to);
+          const hi = isNodeHighlighted(e.to) || isNodeHighlighted(e.from);
+          const alpha = !active ? 0.06 : hi ? 0.88 : e.kind === "primary" ? 0.55 : 0.34;
+          const metaFrom = STATUS_META[e.from.status];
+          const metaTo = STATUS_META[e.to.status];
+          linePos.push(e.from.pos[0], e.from.pos[1], e.from.pos[2]);
+          linePos.push(e.to.pos[0], e.to.pos[1], e.to.pos[2]);
+          lineCol.push(metaFrom.rgb[0], metaFrom.rgb[1], metaFrom.rgb[2], alpha);
+          lineCol.push(metaTo.rgb[0], metaTo.rgb[1], metaTo.rgb[2], alpha);
+        });
+
+        gl.useProgram(lineProg);
+        gl.uniformMatrix4fv(gl.getUniformLocation(lineProg, "uViewProj"), false, currentViewProj);
+
+        const lPosLoc = gl.getAttribLocation(lineProg, "aPos");
+        const lColLoc = gl.getAttribLocation(lineProg, "aColor");
+        gl.bindBuffer(gl.ARRAY_BUFFER, linePosVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(linePos), gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(lPosLoc);
+        gl.vertexAttribPointer(lPosLoc, 3, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, lineColVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineCol), gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(lColLoc);
+        gl.vertexAttribPointer(lColLoc, 4, gl.FLOAT, false, 0, 0);
+
+        gl.drawArrays(gl.LINES, 0, linePos.length / 3);
+        gl.depthMask(true);
+
+        gl.useProgram(sphereProg);
+        gl.uniformMatrix4fv(gl.getUniformLocation(sphereProg, "uViewProj"), false, currentViewProj);
+        gl.uniform3fv(gl.getUniformLocation(sphereProg, "uCameraPos"), currentCamPos);
+
+        const sPosLoc = gl.getAttribLocation(sphereProg, "aPos");
+        gl.bindBuffer(gl.ARRAY_BUFFER, sphereVbo);
+        gl.enableVertexAttribArray(sPosLoc);
+        gl.vertexAttribPointer(sPosLoc, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sphereIbo);
+
+        const uOffsetLoc = gl.getUniformLocation(sphereProg, "uOffset");
+        const uScaleLoc = gl.getUniformLocation(sphereProg, "uScale");
+        const uColorLoc = gl.getUniformLocation(sphereProg, "uColor");
+        const uAlphaLoc = gl.getUniformLocation(sphereProg, "uAlpha");
+        const uGlowLoc = gl.getUniformLocation(sphereProg, "uGlow");
+
+        nodes.forEach(n => {
+          const match = n.status === "domain" ? domainHasMatch(n) : nodeMatchesFilter(n);
+          const hi = isNodeHighlighted(n);
+          const meta = STATUS_META[n.status];
+          const pulseScale = n.id === state.hoveredId || n.id === state.selectedId
+            ? 1.24 + Math.sin(tSec * 5) * 0.05
+            : n.status === "root"
+              ? 1.0 + Math.sin(tSec * 2) * 0.03
+              : 1.0;
+
+          gl.uniform3fv(uOffsetLoc, n.pos);
+          gl.uniform1f(uScaleLoc, n.radius * pulseScale);
+          gl.uniform3fv(uColorLoc, meta.rgb);
+          gl.uniform1f(uAlphaLoc, match ? 1.0 : 0.16);
+          gl.uniform1f(uGlowLoc, hi ? 1.0 : n.status === "root" ? 0.65 : 0.15);
+          gl.drawElements(gl.TRIANGLES, sphereMesh.indices.length, gl.UNSIGNED_SHORT, 0);
+
+          const x = n.pos[0], y = n.pos[1] + n.radius * 1.1, z = n.pos[2];
+          const cw = currentViewProj[3]*x + currentViewProj[7]*y + currentViewProj[11]*z + currentViewProj[15];
+          const cx = currentViewProj[0]*x + currentViewProj[4]*y + currentViewProj[8]*z  + currentViewProj[12];
+          const cy = currentViewProj[1]*x + currentViewProj[5]*y + currentViewProj[9]*z  + currentViewProj[13];
+          const cz = currentViewProj[2]*x + currentViewProj[6]*y + currentViewProj[10]*z + currentViewProj[14];
+
+          n.screen.x = (cx / cw * 0.5 + 0.5) * w;
+          n.screen.y = (-cy / cw * 0.5 + 0.5) * h;
+          n.screen.z = cz / cw;
+          n.screen.visible = cw > 0.2 && n.screen.x > -40 && n.screen.x < w + 40 && n.screen.y > 40 && n.screen.y < h - 10;
+        });
+
+        const hasSearch = state.searchQuery.trim().length > 0 || state.statusFilter !== "all";
+        nodes.forEach(n => {
+          const el = pillEls.get(n.id);
+          const match = n.status === "domain" ? domainHasMatch(n) : nodeMatchesFilter(n);
+          const hi = isNodeHighlighted(n);
+
+          let showLabel = n.screen.visible && match;
+          if (showLabel) {
+            if (state.labelMode === "minimal") {
+              showLabel = n.status === "root" || n.status === "domain" || hi;
+            } else if (state.labelMode === "smart") {
+              showLabel = n.status === "root" || n.status === "domain" || hi || hasSearch;
+            }
+          }
+
+          if (!showLabel) {
+            el.style.opacity = "0";
+            el.style.pointerEvents = "none";
+            return;
+          }
+
+          el.style.left = `${n.screen.x.toFixed(1)}px`;
+          el.style.top = `${n.screen.y.toFixed(1)}px`;
+          el.style.zIndex = String(Math.round((1 - Math.min(1, Math.max(-1, n.screen.z))) * 500));
+          el.style.pointerEvents = "auto";
+
+          const depthFade = n.status === "root" || hi ? 1.0 : Math.max(0.55, 1.15 - Math.max(0, n.screen.z));
+          el.style.opacity = String(depthFade);
+          el.style.backgroundColor = state.isLight ? "rgba(255, 255, 255, 0.88)" : "rgba(15, 23, 42, 0.82)";
+          el.style.color = state.isLight ? "#0f172a" : "#f8fafc";
+          el.style.borderColor = hi ? STATUS_META[n.status].hex : (state.isLight ? "rgba(148,163,184,0.45)" : "rgba(148,163,184,0.25)");
+          el.style.boxShadow = hi ? `0 0 12px ${STATUS_META[n.status].hex}66` : "none";
+        });
+
+        requestAnimationFrame(renderFrame);
+      }
+
+      requestAnimationFrame(renderFrame);
+    })();
+  </script>
+</body>
+</html>

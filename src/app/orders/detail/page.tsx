@@ -31,6 +31,9 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
     getOrderDetails,
     convertEstimateToOrder,
+    convertEstimateToProforma,
+    convertProformaToOrder,
+    convertOrderToChallan,
     confirmSalesOrder,
     generateInvoiceFromOrder,
     cancelSalesOrder,
@@ -107,9 +110,34 @@ function OrderDetailContent() {
     const handleConvert = async () => {
         if (!order) return;
         setActionLoading(true);
-        const success = await convertEstimateToOrder(order.id);
+        const success = order.order_type === 'proforma'
+            ? await convertProformaToOrder(order.id)
+            : await convertEstimateToOrder(order.id);
         if (success) {
-            fetchOrder(); // Refresh to show new status
+            fetchOrder();
+        }
+        setActionLoading(false);
+    };
+
+    const handleConvertToProforma = async () => {
+        if (!order) return;
+        setActionLoading(true);
+        const res = await convertEstimateToProforma(order.id);
+        if (res.success && res.proformaId) {
+            router.push(`/orders/detail?id=${res.proformaId}`);
+        }
+        setActionLoading(false);
+    };
+
+    const handleCreateChallan = async () => {
+        if (!order) return;
+        setActionLoading(true);
+        const res = await convertOrderToChallan(order.id);
+        if (res.success && res.challanId) {
+            toast.success(`Delivery Challan ${res.challanNumber} created`);
+            router.push(`/challan/detail?id=${res.challanId}`);
+        } else if (res.error) {
+            toast.error(res.error);
         }
         setActionLoading(false);
     };
@@ -323,6 +351,8 @@ function OrderDetailContent() {
     if (!order) return null;
 
     const isEstimate = order.order_type === 'estimate';
+    const isProforma = order.order_type === 'proforma';
+    const isQuoteOrProforma = isEstimate || isProforma;
     const hasDispatchedShipment = shipments.some(
         (s) => s.shipping_status === "in_transit" || s.shipping_status === "delivered"
     );
@@ -332,7 +362,7 @@ function OrderDetailContent() {
     return (
         <div className="flex flex-col h-full overflow-hidden bg-bg-navy">
             <Header
-                title={`${isEstimate ? 'Estimate' : 'Order'} #${order.order_number}`}
+                title={`${isEstimate ? 'Estimate' : isProforma ? 'Proforma Invoice' : 'Order'} #${order.order_number}`}
                 subtitle={`Created on ${safeFormatDate(order.created || order.created_at, formatDate)}`}
                 action={
                     <div className="flex flex-wrap items-center gap-2 sm:gap-3">
@@ -361,7 +391,19 @@ function OrderDetailContent() {
                         </Button>
 
                         {/* Actions based on Status */}
-                        {isEstimate && order.status === 'draft' && (
+                        {isEstimate && order.status !== 'cancelled' && (
+                            <Button
+                                variant="outline"
+                                onClick={handleConvertToProforma}
+                                disabled={actionLoading}
+                                className="border-purple-500/40 text-purple-300 hover:bg-purple-500/10"
+                            >
+                                <FileText size={18} className="mr-2" />
+                                Convert to Proforma
+                            </Button>
+                        )}
+
+                        {isQuoteOrProforma && order.status !== 'cancelled' && (
                             <Button
                                 onClick={handleConvert}
                                 disabled={actionLoading}
@@ -372,7 +414,7 @@ function OrderDetailContent() {
                             </Button>
                         )}
 
-                        {!isEstimate && order.status === 'draft' && (
+                        {!isQuoteOrProforma && order.status === 'draft' && (
                             <Button
                                 onClick={handleConfirm}
                                 disabled={actionLoading}
@@ -383,7 +425,19 @@ function OrderDetailContent() {
                             </Button>
                         )}
 
-                        {!isEstimate && order.status === 'confirmed' && (
+                        {!isQuoteOrProforma && order.status === 'confirmed' && !order.converted_to_challan_id && (
+                            <Button
+                                variant="outline"
+                                onClick={handleCreateChallan}
+                                disabled={actionLoading}
+                                className="border-blue-500/40 text-blue-300 hover:bg-blue-500/10"
+                            >
+                                <Truck size={18} className="mr-2" />
+                                Create Challan
+                            </Button>
+                        )}
+
+                        {!isQuoteOrProforma && order.status === 'confirmed' && (
                             <Button
                                 onClick={handleInvoice}
                                 disabled={actionLoading}

@@ -171,7 +171,14 @@ function assertHttpUrl(url: string): string {
     // Re-check at fetch time, not only in the settings schema: a stored row can
     // predate the validation and every request would otherwise reach a private
     // host (AI-SYS-04).
-    if (isBlockedAiHost(parsed.hostname, parsed.port)) {
+    // AI-4: a LOOPBACK provider is the operator's own machine (Ollama, LM
+    // Studio) — it is why cleartext http is allowed just above. Blocking it here
+    // made every local provider unusable. Private ranges, metadata and the app's
+    // own ports stay blocked.
+    const loopback = isLoopbackAiHost(parsed.hostname);
+    const port = Number(parsed.port || (parsed.protocol === 'http:' ? '80' : '443'));
+    const appPort = (port >= 8090 && port <= 8199) || port === 21465 || port === 3210 || port === 3000 || port === 3001;
+    if (isBlockedAiHost(parsed.hostname, parsed.port) && (!loopback || appPort)) {
         throw new AiProviderError('The provider base URL points at a private or internal address.', {
             code: 'invalid_provider_url',
         });
@@ -182,7 +189,9 @@ function assertHttpUrl(url: string): string {
 /** Literal checks plus DNS resolution of the actual host that will be dialled. */
 async function assertResolvableHttpUrl(url: string): Promise<string> {
     const parsed = new URL(assertHttpUrl(url));
-    if (await isBlockedAiHostByResolution(parsed.hostname, parsed.port)) {
+    // AI-4: a loopback literal has no DNS step and is the operator's own host.
+    if (!isLoopbackAiHost(parsed.hostname)
+        && await isBlockedAiHostByResolution(parsed.hostname, parsed.port)) {
         throw new AiProviderError('The provider host resolves to a private or internal address.', {
             code: 'invalid_provider_url',
         });

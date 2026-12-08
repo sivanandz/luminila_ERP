@@ -54,6 +54,12 @@ export interface Product extends PBRecord {
     occasion?: string;
     base_metal?: string;
     stone_type?: string;
+    base_unit?: string;
+    alternate_unit?: string;
+    unit_conversion_factor?: number;
+    track_batches?: boolean;
+    track_serials?: boolean;
+    valuation_method?: 'weighted_avg' | 'fifo' | 'lifo' | 'last_purchase' | 'standard';
 }
 
 export interface ProductVariant extends PBRecord {
@@ -116,6 +122,9 @@ export interface SaleItem extends PBRecord {
     sale: string; // Relation → sales
     variant: string; // Relation → product_variants
     quantity: number;
+    actual_quantity?: number;
+    billed_quantity?: number;
+    unit_factor?: number;
     unit_price: number;
     /** Cost snapshot at sale time (landed → purchase fallback). Missing = backfill pending. */
     unit_cost?: number;
@@ -203,18 +212,22 @@ export interface VendorProduct extends PBRecord {
     vendor_sku?: string;
     vendor_price?: number;
     lead_time_days: number;
+    min_order_qty?: number;
 }
 
 // ===========================================
 // ORDERS
 // ===========================================
 
-export type SalesOrderType = 'estimate' | 'sales_order';
+export type SalesOrderType = 'estimate' | 'proforma' | 'sales_order';
 export type SalesOrderStatus = 'draft' | 'sent' | 'confirmed' | 'shipped' | 'delivered' | 'cancelled' | 'invoiced';
 
 export interface SalesOrder extends PBRecord {
     order_number: string;
     order_type: SalesOrderType;
+    converted_from_id?: string;
+    converted_to_challan_id?: string;
+    converted_to_invoice_id?: string;
     customer?: string; // Relation → customers
     customer_name?: string;
     customer_phone?: string;
@@ -246,6 +259,9 @@ export interface SalesOrderItem extends PBRecord {
     variant?: string; // Relation → product_variants
     description?: string;
     quantity: number;
+    actual_quantity?: number;
+    billed_quantity?: number;
+    unit_factor?: number;
     unit_price: number;
     /** Cost snapshot at sale time (landed → purchase fallback). Missing = backfill pending. */
     unit_cost?: number;
@@ -334,6 +350,9 @@ export interface CartItem {
     id?: string;
     variant: ProductVariant & { expand?: { product?: Product } };
     quantity: number;
+    actual_quantity?: number;
+    billed_quantity?: number;
+    unit_factor?: number;
     unit_price: number;
     gross_weight?: number;
     net_weight?: number;

@@ -49,7 +49,7 @@ export interface BackupData {
         activity_logs?: unknown[];
         payment_links?: unknown[];
         whatsapp_opt_outs?: unknown[];
-    };
+    } & Partial<Record<BackupTable, unknown[]>>;
     /** Tables that could not be read during export. Never silently dropped. */
     errors?: Array<{ table: string; error: string }>;
 }
@@ -58,15 +58,25 @@ const BACKUP_VERSION = "1.0.0";
 
 /**
  * Every collection the exporter writes, in a restore-safe order (referenced
- * rows before the rows that point at them).
+ * rows before the rows that point at them). SEC-14: the newer business
+ * collections are included; operational queues/logs, OTP rows, analytics
+ * snapshots and AI provider config (keys) are deliberately not.
  */
 export const BACKUP_TABLES = [
     "vendors",
     "customers",
     "expense_categories",
     "categories",
+    "product_attributes",
+    "product_attribute_values",
+    "inventory_locations",
+    "location_stocks",
+    "store_settings",
+    "loyalty_settings",
+    "price_lists",
     "products",
     "product_variants",
+    "vendor_products",
     "loyalty_tiers",
     "cash_registers",
     "bank_accounts",
@@ -75,21 +85,51 @@ export const BACKUP_TABLES = [
     "sales",
     "sales_orders",
     "purchase_orders",
+    "goods_received_notes",
+    "purchase_bills",
+    "debit_notes",
     "invoices",
     "delivery_challans",
+    "credit_notes",
     "sale_items",
     "sales_order_items",
     "purchase_order_items",
+    "grn_items",
+    "purchase_bill_items",
+    "vendor_payments",
+    "debit_note_items",
+    "delivery_challan_items",
     "invoice_items",
     "invoice_payments",
+    "credit_note_items",
+    "discount_usage",
     "stock_movements",
     "expenses",
     "cash_register_shifts",
     "cash_drawer_operations",
     "bank_transactions",
     "loyalty_transactions",
-    "credit_notes",
-    "delivery_challan_items",
+    "manufacturing_jobs",
+    "shipments",
+    "order_packing",
+    "inventory_transfers",
+    "inventory_audits",
+    "physical_stock_vouchers",
+    "bom_templates",
+    "job_work_orders",
+    "stock_batches",
+    "stock_serials",
+    "stock_cost_layers",
+    "stock_discrepancies",
+    "customer_interactions",
+    "consent_events",
+    "flash_drops",
+    "flash_drop_reservations",
+    "whatsapp_chats",
+    "whatsapp_messages",
+    "whatsapp_campaigns",
+    "broadcast_messages",
+    "number_sequences",
     "payment_links",
     "activity_logs",
     "whatsapp_opt_outs",

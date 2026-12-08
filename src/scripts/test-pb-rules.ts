@@ -1,0 +1,335 @@
+/**
+ * PocketBase rule probe for migration 1795400000 (audit SYS-2).
+ *
+ * It creates users, roles and records, so it must ONLY ever run against a
+ * THROWAWAY PocketBase on this machine: a PB_RULES_URL that is not loopback is
+ * refused. Without the three variables below it skips (exit 0):
+ *
+ *   set PB_RULES_URL=http://127.0.0.1:8098
+ *   set PB_RULES_EMAIL=<throwaway superuser email>
+ *   set PB_RULES_PASSWORD=<its password>
+ *   node node_modules\tsx\dist\cli.mjs src/scripts/test-pb-rules.ts
+ *
+ * PB_RULES_SNAPSHOT=1 prints the write matrix instead of asserting.
+ */
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+
+const BASE = process.env.PB_RULES_URL;
+const EMAIL = process.env.PB_RULES_EMAIL;
+const PASSWORD = process.env.PB_RULES_PASSWORD;
+if (!BASE || !EMAIL || !PASSWORD) {
+    console.log('pb-rules: skipped (point PB_RULES_URL, PB_RULES_EMAIL and PB_RULES_PASSWORD at a THROWAWAY PocketBase)');
+    process.exit(0);
+}
+
+const base = new URL(BASE);
+if (base.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname)) {
+    console.error('pb-rules: refused — PB_RULES_URL must be a loopback THROWAWAY PocketBase');
+    process.exit(1);
+}
+
+/** PocketBase ids are 15 lowercase alphanumerics; nothing else reaches a request path. */
+function pbId(value: unknown): string {
+    const id = String(value ?? '');
+    if (!/^[a-z0-9]{15}$/.test(id)) throw new Error(`unexpected PocketBase id: ${id.slice(0, 40)}`);
+    return id;
+}
+
+type Reply = { status: number; data: Record<string, unknown> & { items?: Array<Record<string, unknown>>; token?: string } };
+const ok = (reply: Reply) => reply.status >= 200 && reply.status < 300;
+
+async function api(path: string, init: { method?: string; body?: unknown; token?: string } = {}): Promise<Reply> {
+    const res = await fetch(`${base.origin}${path}`, {
+        method: init.method ?? 'GET',
+        headers: {
+            'Content-Type': 'application/json',
+            ...(init.token ? { Authorization: init.token } : {}),
+        },
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    });
+    let data: Reply['data'] | null = null;
+    try {
+        data = (await res.json()) as Reply['data'];
+    } catch {
+        /* non-JSON reply */
+    }
+    return { status: res.status, data: data ?? {} };
+}
+
+/** `collection` and `id` come from this file's constants and from pbId(). */
+const recordPath = (collection: string, id: string) => `/api/collections/${collection}/records/${id}`;
+
+const A = 'a@tenant.test';
+const B = 'b@tenant.test';
+/** name → login email, tenant and (system or custom) role. */
+const PERSONAS: Record<string, { email: string; tenant: string; role?: string }> = {
+    owner: { email: A, tenant: A },
+    admin: { email: 'a.admin@tenant.test', tenant: A, role: 'Admin' },
+    manager: { email: 'a.manager@tenant.test', tenant: A, role: 'Manager' },
+    staff: { email: 'a.staff@tenant.test', tenant: A, role: 'Staff' },
+    custom: { email: 'a.custom@tenant.test', tenant: A, role: 'Custom Clerk' },
+    viewer: { email: 'a.viewer@tenant.test', tenant: A, role: 'Viewer' },
+    norole: { email: 'a.norole@tenant.test', tenant: A },
+    adminB: { email: 'b.admin@tenant.test', tenant: B, role: 'Admin' },
+};
+
+const SYSTEM_ROLES = ['Admin', 'Manager', 'Staff', 'Viewer'];
+/** Collections whose write rules deny role-less and Viewer-only users. */
+const WRITER_COLLECTIONS = [
+    'sales', 'sale_items', 'invoices', 'invoice_items', 'invoice_payments', 'discounts',
+    'cash_register_shifts', 'cash_drawer_operations', 'delivery_challans', 'shipments',
+    'order_packing', 'payment_links', 'stock_movements', 'product_variants',
+];
+const WRITERS = ['owner', 'admin', 'manager', 'staff', 'custom'];
+const NON_WRITERS = ['viewer', 'norole', 'adminB'];
+
+let passed = 0;
+let failed = 0;
+async function test(name: string, fn: () => Promise<void>) {
+    try {
+        await fn();
+        passed += 1;
+        console.log(`  PASS  ${name}`);
+    } catch (error) {
+        failed += 1;
+        console.error(`  FAIL  ${name}`);
+        console.error(`        ${error instanceof Error ? error.message : String(error)}`);
+    }
+}
+
+async function main(): Promise<void> {
+    const superuser = String((await api('/api/collections/_superusers/auth-with-password', {
+        method: 'POST', body: { identity: EMAIL, password: PASSWORD },
+    })).data.token ?? '');
+    if (!superuser) {
+        console.error('pb-rules: could not authenticate the throwaway superuser');
+        process.exit(1);
+    }
+    const su = { token: superuser };
+
+    async function findOne(collection: string, filter: string): Promise<string | null> {
+        const reply = await api(`/api/collections/${collection}/records?filter=${encodeURIComponent(filter)}`, su);
+        return reply.data.items?.[0]?.id ? pbId(reply.data.items[0].id) : null;
+    }
+    /** Auth records need a password to exist; sessions come from impersonation. */
+    const probePassword = randomBytes(24).toString('hex');
+    const NEW_USER = { password: probePassword, passwordConfirm: probePassword };
+    const create = async (collection: string, body: Record<string, unknown>, token = superuser): Promise<Reply> =>
+        api(`/api/collections/${collection}/records`, { method: 'POST', token, body });
+    const remove = (collection: string, id: string) => api(recordPath(collection, id), { method: 'DELETE', token: superuser });
+    const ensureUser = async (email: string, tenant: string): Promise<string> =>
+        (await findOne('users', `email="${email}"`)) ?? pbId((await create('users', { email, account_email: tenant, name: email, is_active: true, ...NEW_USER })).data.id);
+    /** `owner` is the tenant of a custom role, or '' for a system role. */
+    const ensureRole = async (name: string, owner: string): Promise<string> =>
+        (await findOne('roles', `name="${name}"`)) ?? pbId((await create('roles', { name, is_system: !owner, account_email: owner, permissions: {} })).data.id);
+
+    const roleId: Record<string, string> = {};
+    for (const name of [...SYSTEM_ROLES, 'Custom Clerk']) {
+        roleId[name] = await ensureRole(name, name === 'Custom Clerk' ? A : '');
+    }
+
+    const tokens: Record<string, string> = {};
+    for (const [persona, info] of Object.entries(PERSONAS)) {
+        const userId = await ensureUser(info.email, info.tenant);
+        if (info.role) await create('user_roles', { user: userId, role: roleId[info.role], account_email: info.tenant });
+        tokens[persona] = String((await api(`/api/collections/users/impersonate/${userId}`, {
+            method: 'POST', token: superuser, body: { duration: 3600 },
+        })).data.token ?? '');
+    }
+
+    const collectionNames: Record<string, string> = {};
+    for (const item of (await api('/api/collections?perPage=200', su)).data.items ?? []) {
+        collectionNames[String(item.id)] = String(item.name);
+    }
+    const schemas: Record<string, Array<Record<string, unknown>>> = {};
+    const relationTargets: Record<string, string> = {};
+    // Values carry the run's tag so a re-run against the same database cannot
+    // collide with the rows an earlier run left behind.
+    const runTag = randomBytes(3).toString('hex');
+    let probeCounter = 0;
+    /** One existing tenant-A row of the collection a required relation points at. */
+    async function relationTarget(collectionId: string): Promise<string> {
+        if (relationTargets[collectionId] && relationTargets[collectionId] !== 'pending') return relationTargets[collectionId];
+        const target = collectionNames[collectionId];
+        if (!target || relationTargets[collectionId] === 'pending') throw new Error(`cannot resolve relation ${collectionId}`);
+        relationTargets[collectionId] = 'pending';
+        relationTargets[collectionId] = await findOne(target, `account_email="${A}"`)
+            ?? pbId((await create(target, await minimalRecord(target, A))).data.id);
+        return relationTargets[collectionId];
+    }
+    /** A valid record for `collection`: every required non-system field filled. */
+    async function minimalRecord(collection: string, tenant: string): Promise<Record<string, unknown>> {
+        schemas[collection] ??= ((await api(`/api/collections/${collection}`, su)).data.fields ?? []) as Array<Record<string, unknown>>;
+        const body: Record<string, unknown> = { account_email: tenant };
+        for (const field of schemas[collection]) {
+            const name = String(field.name ?? '');
+            if (field.system || !field.required || name === 'account_email') continue;
+            probeCounter += 1;
+            switch (field.type) {
+                case 'number': body[name] = Math.max(Number(field.min ?? 0), 1); break;
+                case 'bool': body[name] = true; break;
+                case 'select': body[name] = (field.values as string[])[0]; break;
+                case 'json': body[name] = {}; break;
+                case 'date': body[name] = new Date().toISOString(); break;
+                case 'relation': body[name] = await relationTarget(String(field.collectionId)); break;
+                case 'url': body[name] = 'https://example.com'; break;
+                case 'email': body[name] = `p${runTag}${probeCounter}@example.com`; break;
+                default: body[name] = `${name} ${runTag}${probeCounter}`;
+            }
+        }
+        return body;
+    }
+
+    console.log('pb-rules');
+    const snapshot = process.env.PB_RULES_SNAPSHOT === '1';
+    const matrix: Record<string, Record<string, string>> = {};
+
+    for (const collection of WRITER_COLLECTIONS) {
+        const name = `${collection}: only owner / Admin / Manager / Staff / custom roles may write`;
+        const run = async () => {
+            matrix[collection] = {};
+            for (const persona of [...WRITERS, ...NON_WRITERS]) {
+                const token = tokens[persona];
+                const created = await create(collection, await minimalRecord(collection, A), token);
+                // Owned rows the persona tries to update and delete.
+                const seeds: string[] = [];
+                for (let i = 0; i < 2; i += 1) {
+                    const seed = await create(collection, await minimalRecord(collection, A));
+                    if (!ok(seed)) throw new Error(`seed ${collection} failed: ${seed.status} ${JSON.stringify(seed.data).slice(0, 200)}`);
+                    seeds.push(pbId(seed.data.id));
+                }
+                const updated = await api(recordPath(collection, seeds[0]), { method: 'PATCH', token, body: {} });
+                const deleted = await api(recordPath(collection, seeds[1]), { method: 'DELETE', token });
+                matrix[collection][persona] = `create ${created.status} / update ${updated.status} / delete ${deleted.status}`;
+                for (const id of seeds) await remove(collection, id);
+                if (ok(created)) await remove(collection, pbId(created.data.id));
+                if (!snapshot) {
+                    const expected = WRITERS.includes(persona);
+                    // Invoices were already deletable only by the owner or an Admin.
+                    const mayDelete = collection === 'invoices' ? ['owner', 'admin'].includes(persona) : expected;
+                    for (const [verb, reply, allowed] of [['create', created, expected], ['update', updated, expected], ['delete', deleted, mayDelete]] as const) {
+                        assert.equal(ok(reply), allowed, `${persona} ${verb} returned ${reply.status} ${JSON.stringify(reply.data).slice(0, 160)}`);
+                    }
+                }
+            }
+        };
+        if (snapshot) await run();
+        else await test(name, run);
+    }
+
+    // activity_logs are claim markers that staff delete, so only update/delete are restricted.
+    await test('activity_logs: any tenant member creates, only writers update and delete', async () => {
+        for (const persona of [...WRITERS, ...NON_WRITERS]) {
+            const token = tokens[persona];
+            const created = await create('activity_logs', await minimalRecord('activity_logs', PERSONAS[persona].tenant), token);
+            const seed = pbId((await create('activity_logs', await minimalRecord('activity_logs', A))).data.id);
+            const updated = await api(recordPath('activity_logs', seed), { method: 'PATCH', token, body: {} });
+            const deleted = await api(recordPath('activity_logs', seed), { method: 'DELETE', token });
+            await remove('activity_logs', seed);
+            if (ok(created)) await remove('activity_logs', pbId(created.data.id));
+            assert.equal(ok(created), true, `${persona} create returned ${created.status}`);
+            assert.equal(ok(updated), WRITERS.includes(persona), `${persona} update returned ${updated.status}`);
+            assert.equal(ok(deleted), WRITERS.includes(persona), `${persona} delete returned ${deleted.status}`);
+        }
+    });
+
+    await test('an Admin of another tenant cannot delete a customer, invoice or sales order', async () => {
+        for (const collection of ['customers', 'invoices', 'sales_orders']) {
+            const id = pbId((await create(collection, await minimalRecord(collection, A))).data.id);
+            const denied = await api(recordPath(collection, id), { method: 'DELETE', token: tokens.adminB });
+            assert.equal(ok(denied), false, `tenant B admin deleted a tenant A ${collection} (${denied.status})`);
+            const allowed = await api(recordPath(collection, id), { method: 'DELETE', token: tokens.admin });
+            assert.equal(ok(allowed), true, `tenant A admin could not delete its own ${collection} (${allowed.status})`);
+        }
+    });
+
+    await test('a tenant session cannot send account_email on an update', async () => {
+        const id = pbId((await create('customers', await minimalRecord('customers', A))).data.id);
+        const reply = await api(recordPath('customers', id), {
+            method: 'PATCH', token: tokens.admin, body: { account_email: B },
+        });
+        await remove('customers', id);
+        assert.equal(reply.status, 404);
+    });
+
+    await test('a tenant Admin cannot mint or promote a system role', async () => {
+        const minted = await create('roles', { name: 'Rogue System', is_system: true, permissions: {} }, tokens.admin);
+        const custom = await ensureRole('Promote Me', A);
+        const promoted = await api(recordPath('roles', custom), {
+            method: 'PATCH', token: tokens.admin, body: { is_system: true },
+        });
+        await remove('roles', custom);
+        if (ok(minted)) await remove('roles', pbId(minted.data.id));
+        assert.equal(ok(minted), false, `minted an is_system role (${minted.status})`);
+        assert.equal(ok(promoted), false, `promoted a custom role to is_system (${promoted.status})`);
+    });
+
+    await test('a tenant Admin cannot attach roles across tenants', async () => {
+        const foreignUser = await ensureUser('b.plain@tenant.test', B);
+        const foreignRole = await ensureRole('B Private', B);
+        const ownUser = await ensureUser('a.plain@tenant.test', A);
+        const links = [
+            { user: foreignUser, role: roleId.Admin, account_email: A },
+            { user: ownUser, role: foreignRole, account_email: A },
+        ];
+        for (const link of links) {
+            const reply = await create('user_roles', link, tokens.admin);
+            if (ok(reply)) await remove('user_roles', pbId(reply.data.id));
+            assert.equal(ok(reply), false, `linked ${JSON.stringify(link)} (${reply.status})`);
+        }
+        const allowed = await create('user_roles', { user: ownUser, role: roleId.Manager, account_email: A }, tokens.admin);
+        assert.equal(ok(allowed), true, `could not link a system role to one of its own users (${allowed.status})`);
+    });
+
+    await test('store_settings: secret rows are Admin-only and cannot be re-keyed into', async () => {
+        const secret = pbId((await create('store_settings', { key: 'gateway_secrets', value: { secret: 'x' }, account_email: A })).data.id);
+        const visible = async (token: string) =>
+            (await api(`/api/collections/store_settings/records?filter=${encodeURIComponent('key="gateway_secrets"')}`, { token })).data.items?.length ?? -1;
+        assert.equal(await visible(tokens.viewer), 0, 'a Viewer can list the gateway_secrets row');
+        assert.equal(await visible(tokens.admin), 1, 'the tenant Admin cannot list the gateway_secrets row');
+        await remove('store_settings', secret);
+
+        const planted = pbId((await create('store_settings', { key: 'innocent', value: 'v', account_email: A }, tokens.viewer)).data.id);
+        const rekeyed = await api(recordPath('store_settings', planted), {
+            method: 'PATCH', token: tokens.viewer, body: { key: 'gateway_secrets', value: { secret: 'mine' } },
+        });
+        await remove('store_settings', planted);
+        assert.equal(ok(rekeyed), false, `a Viewer re-keyed its row to gateway_secrets (${rekeyed.status})`);
+    });
+
+    await test('a tenant session can record a consent event', async () => {
+        const reply = await create('consent_events', await minimalRecord('consent_events', A), tokens.staff);
+        if (ok(reply)) await remove('consent_events', pbId(reply.data.id));
+        assert.equal(reply.status, 200, JSON.stringify(reply.data).slice(0, 160));
+    });
+
+    await test('schema: autodate sort, broadcast sending status, ₹0 sale, large image_data', async () => {
+        for (const collection of ['payment_links', 'inventory_transfers', 'shipments']) {
+            const reply = await api(`/api/collections/${collection}/records?sort=-created`, su);
+            assert.equal(reply.status, 200, `sort=-created on ${collection} returned ${reply.status}`);
+        }
+        for (const [label, collection, body] of [
+            ['status=sending', 'broadcast_messages', { ...(await minimalRecord('broadcast_messages', A)), status: 'sending' }],
+            ['a ₹0 sale', 'sales', { ...(await minimalRecord('sales', A)), subtotal: 0, total: 0 }],
+            ['a 50k-char image_data', 'products', { ...(await minimalRecord('products', A)), image_data: 'A'.repeat(50_000) }],
+        ] as const) {
+            const reply = await create(collection, body);
+            if (ok(reply)) await remove(collection, pbId(reply.data.id));
+            assert.equal(reply.status, 200, `${label} returned ${reply.status} ${JSON.stringify(reply.data).slice(0, 160)}`);
+        }
+    });
+
+    if (snapshot) {
+        console.log(JSON.stringify(matrix, null, 1));
+        console.log('snapshot only — nothing asserted');
+        return;
+    }
+    console.log(`\n${passed} passed, ${failed} failed`);
+    if (failed > 0) process.exit(1);
+}
+
+main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+});

@@ -61,23 +61,31 @@ function looksLikeSecretValue(value: string): boolean {
 }
 
 /** Redact secrets by setting name and, additionally, by value pattern (INF-8). */
-function redactSettingsRow(row: unknown): unknown {
+export function redactSettingsRow(row: unknown): unknown {
     if (!row || typeof row !== 'object') return row;
     const record = row as Record<string, unknown>;
     const result: Record<string, unknown> = { ...record };
 
-    // Existing rule: a secret-looking setting name redacts its value.
-    if (SECRET_KEY.test(String(record.key || ''))) {
-        result.value = '[REDACTED]';
-    }
+    // A secret-looking setting name redacts its whole value.
+    const secretSetting = SECRET_KEY.test(String(record.key || ''));
 
     for (const [field, value] of Object.entries(record)) {
-        if (typeof value !== 'string' || SETTING_ID_FIELDS.has(field)) continue;
-        if (SECRET_KEY.test(field) || looksLikeSecretValue(value)) {
+        if (SETTING_ID_FIELDS.has(field)) continue;
+        if (SECRET_KEY.test(field) || (secretSetting && field === 'value')) {
             result[field] = '[REDACTED]';
+        } else {
+            // SEC-3: a JSON `value` carries its secrets in nested fields.
+            result[field] = redactValue(value);
         }
     }
     return result;
+}
+
+function redactValue(value: unknown): unknown {
+    if (typeof value === 'string') return looksLikeSecretValue(value) ? '[REDACTED]' : value;
+    if (Array.isArray(value)) return value.map(redactValue);
+    if (value && typeof value === 'object') return redactSettingsRow(value);
+    return value;
 }
 
 type ReadResult<T> =

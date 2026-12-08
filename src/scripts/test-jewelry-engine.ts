@@ -87,9 +87,10 @@ assert(pricePerGram.grossWeight === 14.500, 'Gross weight retained');
 assert(pricePerGram.netWeight === 12.200, 'Net weight deducted correctly (12.200g)');
 assert(pricePerGram.effectiveWastageWeight === 12.810, 'Wastage: 12.200 * 1.05 = 12.810g');
 assert(pricePerGram.metalAmount === 89670, 'Metal amount: 12.810g * ₹7,000 = ₹89,670');
-assert(pricePerGram.makingChargesAmount === 6525, 'Making charges: 14.500g * ₹450 = ₹6,525');
+// Per-gram making follows net weight, not gross (ENG-7).
+assert(pricePerGram.makingChargesAmount === 5490, 'Making charges: 12.200g net * ₹450 = ₹5,490 (ENG-7)');
 assert(pricePerGram.stoneAmount === 2500, 'Stone charges: ₹2,500');
-assert(pricePerGram.taxableSubtotal === 98695, 'Taxable Subtotal: 89,670 + 6,525 + 2,500 = ₹98,695');
+assert(pricePerGram.taxableSubtotal === 97660, 'Taxable Subtotal: 89,670 + 5,490 + 2,500 = ₹97,660');
 
 // 5. Pricing Engine: Percentage Making Charges
 console.log('\n--- 5. Pricing Engine: Percentage Making Charges ---');
@@ -147,20 +148,20 @@ assert(specStr.includes('HUID: AB1234'), 'Formatted string contains HUID code');
 // 9. Full End-to-End GST Tax Integration
 console.log('\n--- 9. GST Tax Integration ---');
 const gstIntra = calculateGST(pricePerGram.taxableSubtotal, '29', '29', GST_RATES.JEWELRY); // Intra-state 3%
-assert(gstIntra.taxableAmount === 98695, 'Taxable amount preserved in GST calculation');
+assert(gstIntra.taxableAmount === 97660, 'Taxable amount preserved in GST calculation');
 assert(gstIntra.cgstRate === 1.5, 'CGST rate is 1.5%');
 assert(gstIntra.sgstRate === 1.5, 'SGST rate is 1.5%');
 assert(gstIntra.igstRate === 0, 'IGST rate is 0% for intra-state');
-assert(gstIntra.cgstAmount === 1480.43, 'CGST rounded to ₹1,480.43');
-assert(gstIntra.sgstAmount === 1480.43, 'SGST rounded to ₹1,480.43');
-assert(gstIntra.totalTax === 2960.86, 'Total tax is CGST + SGST (₹2,960.86)');
-assert(gstIntra.grandTotal === 98695 + 2960.86, 'Grand Total matches Taxable + Tax (₹101,655.86)');
+assert(gstIntra.cgstAmount === 1464.9, 'CGST at 1.5% of ₹97,660 = ₹1,464.90');
+assert(gstIntra.sgstAmount === 1464.9, 'SGST at 1.5% of ₹97,660 = ₹1,464.90');
+assert(gstIntra.totalTax === 2929.8, 'Total tax is CGST + SGST (₹2,929.80)');
+assert(gstIntra.grandTotal === 97660 + 2929.8, 'Grand Total matches Taxable + Tax (₹100,589.80)');
 
 const gstInter = calculateGST(pricePerGram.taxableSubtotal, '29', '27', GST_RATES.JEWELRY); // Inter-state 3%
 assert(gstInter.igstRate === 3.0, 'IGST rate is 3.0% for inter-state');
 assert(gstInter.cgstAmount === 0 && gstInter.sgstAmount === 0, 'Zero CGST/SGST for inter-state');
-assert(gstInter.igstAmount === 2960.85, 'Full 3% allocated to IGST (₹2,960.85)');
-assert(gstInter.grandTotal === 98695 + 2960.85, 'Inter-state Grand Total matches (₹101,655.85)');
+assert(gstInter.igstAmount === 2929.8, 'Full 3% allocated to IGST (₹2,929.80)');
+assert(gstInter.grandTotal === 97660 + 2929.8, 'Inter-state Grand Total matches (₹100,589.80)');
 
 console.log('\n====================================================');
 console.log(`🎉 ALL ${passedTests}/${totalTests} TESTS PASSED BRUTALLY!`);

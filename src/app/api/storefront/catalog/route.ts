@@ -152,24 +152,31 @@ export async function GET(req: NextRequest) {
         });
 
         const productIds = products.map((rec) => rec.id);
-        const variants = productIds.length === 0
-            ? []
-            : await client
+        // SF-13: one OR clause per product made the filter outgrow the request
+        // limits (414) on large catalogues; fetch in chunks and merge.
+        const chunks: string[][] = [];
+        for (let index = 0; index < productIds.length; index += 40) {
+            chunks.push(productIds.slice(index, index + 40));
+        }
+        const variantLists = await Promise.all(chunks.map((ids) =>
+            client
                 .collection("product_variants")
                 .getFullList<{ id: string; product: string; variant_name?: string; stock_level?: number; price_adjustment?: number }>({
                     // Scope the variant read to this tenant's products; the
                     // unfiltered list pulled every store's stock (SF-14).
                     filter: client.filter(
-                        `account_email = {:tenant} && product.is_active = true && (${productIds
+                        `account_email = {:tenant} && product.is_active = true && (${ids
                             .map((_, index) => `product = {:p${index}}`)
                             .join(" || ")})`,
                         {
                             tenant: boundAdminEmail,
-                            ...Object.fromEntries(productIds.map((id, index) => [`p${index}`, id])),
+                            ...Object.fromEntries(ids.map((id, index) => [`p${index}`, id])),
                         }
                     ),
                 })
-                .catch(() => []);
+                .catch(() => [])
+        ));
+        const variants = variantLists.flat();
 
         const catalogue: CatalogProduct[] = products.map((rec) => {
             const own = variants.filter((v) => v.product === rec.id);
@@ -182,6 +189,9 @@ export async function GET(req: NextRequest) {
                     id: v.id,
                     label: v.variant_name || "Standard",
                     stock_level: websiteAlloc ? websiteAlloc.allocatedStock : Math.max(0, physical - activeRes),
+                    // SF-7: the order API charges the selected variant's
+                    // adjustment, so the catalogue must expose it to the UI.
+                    price_adjustment: Number(v.price_adjustment) || 0,
                 };
             });
             const totalStock =

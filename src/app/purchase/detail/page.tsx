@@ -83,6 +83,7 @@ import {
     type PurchaseOrderItem,
 } from "@/lib/purchase";
 import { listVariantsWithProduct } from "@/lib/products";
+import { getInventoryLocations, validateLocationSplits, type InventoryLocation, type LocationSplitInput } from "@/lib/multi-location";
 import { formatINR } from "@/lib/gst";
 import { toast } from "sonner";
 import { QuickProductModal, type QuickProductCreatedResult } from "@/components/inventory";
@@ -114,6 +115,10 @@ function PurchaseOrderDetailContent() {
     const [showReceiveModal, setShowReceiveModal] = useState(false);
     const [showCancelConfirm, setShowCancelConfirm] = useState(false);
     const [receivingQuantities, setReceivingQuantities] = useState<Record<string, number>>({});
+    const [locations, setLocations] = useState<InventoryLocation[]>([]);
+    const [itemLocationIds, setItemLocationIds] = useState<Record<string, string>>({});
+    const [itemSplitEnabled, setItemSplitEnabled] = useState<Record<string, boolean>>({});
+    const [itemLocationSplits, setItemLocationSplits] = useState<Record<string, LocationSplitInput[]>>({});
     const [receivedBy, setReceivedBy] = useState("");
     const [grnNotes, setGrnNotes] = useState("");
     const [processing, setProcessing] = useState(false);
@@ -185,7 +190,11 @@ function PurchaseOrderDetailContent() {
     useEffect(() => {
         const loadVariants = async () => {
             try {
-                const vars = await listVariantsWithProduct({ sort: 'product.name' });
+                const [vars, locs] = await Promise.all([
+                    listVariantsWithProduct({ sort: 'product.name' }),
+                    getInventoryLocations().catch(() => []),
+                ]);
+                setLocations(locs);
                 setAvailableVariants(
                     vars.map((v) => ({
                         id: v.id,
@@ -278,14 +287,36 @@ function PurchaseOrderDetailContent() {
     const handleReceiveGoods = async () => {
         if (!po) return;
 
-        const grnItems: GRNItem[] = po.items
-            .filter((item) => (receivingQuantities[item.id!] || 0) > 0)
-            .map((item) => ({
-                po_item_id: item.id,
-                variant_id: matchedVariants[item.id!] || item.variant_id,
-                quantity_received: receivingQuantities[item.id!] || 0,
-                quantity_rejected: 0,
-            }));
+        const defaultLocId = (locations.find((l) => l.is_default) || locations[0])?.id;
+        const grnItems: GRNItem[] = [];
+        for (const item of po.items) {
+            const qty = receivingQuantities[item.id!] || 0;
+            if (qty <= 0) continue;
+            const splitOn = Boolean(itemSplitEnabled[item.id!]);
+            const splits = itemLocationSplits[item.id!];
+            if (splitOn && splits && splits.length > 0) {
+                const check = validateLocationSplits(qty, splits);
+                if (!check.valid) {
+                    toast.error(`${item.description}: ${check.error}`);
+                    return;
+                }
+                grnItems.push({
+                    po_item_id: item.id,
+                    variant_id: matchedVariants[item.id!] || item.variant_id,
+                    quantity_received: qty,
+                    quantity_rejected: 0,
+                    location_splits: check.normalized,
+                });
+            } else {
+                grnItems.push({
+                    po_item_id: item.id,
+                    variant_id: matchedVariants[item.id!] || item.variant_id,
+                    quantity_received: qty,
+                    quantity_rejected: 0,
+                    location_id: itemLocationIds[item.id!] || defaultLocId,
+                });
+            }
+        }
 
         if (grnItems.length === 0) {
             toast.error("Please enter at least one quantity to receive");
@@ -991,6 +1022,65 @@ function PurchaseOrderDetailContent() {
                                                 <div className="font-bold text-emerald-400 mt-0.5">
                                                     = {onHandStock + receivingQty} units
                                                 </div>
+                                                {locations.length > 0 && receivingQty > 0 && (
+                                                    <div className="mt-2 text-left space-y-1">
+                                                        {!itemSplitEnabled[item.id!] ? (
+                                                            <Select
+                                                                value={itemLocationIds[item.id!] || (locations.find((l) => l.is_default) || locations[0])?.id || ""}
+                                                                onValueChange={(val) =>
+                                                                    val && setItemLocationIds((prev) => ({ ...prev, [item.id!]: val }))
+                                                                }
+                                                            >
+                                                                <SelectTrigger className="h-7 text-[11px] bg-bg-navy/70 border-border/50">
+                                                                    <SelectValue placeholder="Godown" />
+                                                                </SelectTrigger>
+                                                                <SelectContent>
+                                                                    {locations.map((loc) => (
+                                                                        <SelectItem key={loc.id} value={loc.id}>
+                                                                            {loc.code} — {loc.name}
+                                                                        </SelectItem>
+                                                                    ))}
+                                                                </SelectContent>
+                                                            </Select>
+                                                        ) : (
+                                                            <div className="space-y-1 bg-muted/40 p-1.5 rounded border border-border/50">
+                                                                {locations.map((loc) => {
+                                                                    const cur = itemLocationSplits[item.id!]?.find((s) => s.location_id === loc.id)?.quantity ?? 0;
+                                                                    return (
+                                                                        <div key={loc.id} className="flex items-center justify-between gap-1 text-[10px]">
+                                                                            <span className="truncate max-w-[76px]" title={loc.name}>{loc.code}</span>
+                                                                            <Input
+                                                                                type="number"
+                                                                                min="0"
+                                                                                value={cur}
+                                                                                onChange={(e) => {
+                                                                                    const val = Math.max(0, parseInt(e.target.value) || 0);
+                                                                                    setItemLocationSplits((prev) => {
+                                                                                        const list = (prev[item.id!] || []).filter((s) => s.location_id !== loc.id);
+                                                                                        if (val > 0) list.push({ location_id: loc.id, quantity: val });
+                                                                                        return { ...prev, [item.id!]: list };
+                                                                                    });
+                                                                                }}
+                                                                                className="h-6 w-14 text-center font-mono text-[10px] px-1"
+                                                                            />
+                                                                        </div>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        )}
+                                                        {locations.length > 1 && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    setItemSplitEnabled((prev) => ({ ...prev, [item.id!]: !prev[item.id!] }))
+                                                                }
+                                                                className="text-[10px] text-primary hover:underline"
+                                                            >
+                                                                {itemSplitEnabled[item.id!] ? "Single godown" : "Split across godowns"}
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                )}
                                             </TableCell>
                                         </TableRow>
                                     );

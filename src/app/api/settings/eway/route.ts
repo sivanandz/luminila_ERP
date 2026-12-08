@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateOperator, hasCapability } from '@/lib/api-auth';
 import {
-    decryptSecret,
     encryptSecret,
     isEncryptedSecret,
     parseRegistryKey,
@@ -15,9 +14,8 @@ export const runtime = 'nodejs';
  *
  * Client secret and GST-portal password are encrypted with the same
  * AES-256-GCM key the AI provider store uses (`AI_SECRET_KEY`, falling back to
- * `TENANT_REGISTRY_KEY`). The browser never receives them for display: the
- * non-reveal GET returns only `hasClientSecret`/`hasPassword`. NIC
- * authentication asks for `reveal=1`, which requires `settings:update`.
+ * `TENANT_REGISTRY_KEY`). The browser never receives them: the GET returns only
+ * `hasClientSecret`/`hasPassword`, and `reveal=1` is refused (INV-GST-1).
  *
  * Legacy plaintext rows are re-encrypted lazily on the first read when a key is
  * configured.
@@ -113,18 +111,14 @@ export async function GET(req: NextRequest) {
     }
 
     if (reveal) {
-        if (!key && (isEncryptedSecret(clientSecret) || isEncryptedSecret(password))) {
-            return keyRequired();
-        }
-        return NextResponse.json({
-            success: true,
-            configured: true,
-            clientId: row.eway_client_id || '',
-            clientSecret: isEncryptedSecret(clientSecret) ? decryptSecret(clientSecret, key) : clientSecret,
-            username: row.eway_username || '',
-            password: isEncryptedSecret(password) ? decryptSecret(password, key) : password,
-            isProduction: Boolean(row.eway_is_production),
-        });
+        // INV-GST-1: decrypted gateway credentials are never returned to a
+        // browser. The client-side NIC test they fed was CORS-blocked and sent
+        // Base64 instead of the RSA-encrypted payload NIC requires, so it never
+        // worked; a server-side NIC test is the supported path.
+        return NextResponse.json(
+            { success: false, error: 'Secret reveal is disabled. Test the connection server-side.' },
+            { status: 403 }
+        );
     }
 
     return NextResponse.json({

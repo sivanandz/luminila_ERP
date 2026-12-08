@@ -262,7 +262,8 @@ function InvoiceDetailContent() {
     // localStorage; the QR dialog renders a live scannable code from it.
     const handleGenerateQR = () => {
         if (!invoice) return;
-        setUpiId(window.localStorage.getItem(getTenantStorageKey("merchant_upi_id")) || "");
+        const persisted = String(storeSettings?.upi_id || "").trim();
+        setUpiId(persisted || window.localStorage.getItem(getTenantStorageKey("merchant_upi_id")) || "");
         setShowQRPopup(true);
     };
 
@@ -272,7 +273,12 @@ function InvoiceDetailContent() {
             return;
         }
         try {
-            const json = generateEWayBillJSON(invoice, supplierGstin, ewayDetails);
+            // INV-GST-4: the dialog's destination pincode must reach the payload;
+            // ignoring it left invoices without a buyer pincode unable to export.
+            const json = generateEWayBillJSON(invoice, supplierGstin, {
+                ...ewayDetails,
+                toPincode: ewbToPincode.trim() || undefined,
+            });
             exportToJSON(json, `EWB_${invoice.invoice_number}`);
             setShowEwayDialog(false);
             toast.success("E-Way bill exported as JSON!");

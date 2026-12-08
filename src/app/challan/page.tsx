@@ -76,6 +76,7 @@ export default function ChallansPage() {
     const [searchQuery, setSearchQuery] = useState("");
     const [typeFilter, setTypeFilter] = useState<ChallanType | "">("");
     const [statusFilter, setStatusFilter] = useState<ChallanStatus | "">("");
+    const [unbilledOnly, setUnbilledOnly] = useState(false);
 
     const fetchChallans = async () => {
         setLoading(true);
@@ -107,7 +108,17 @@ export default function ChallansPage() {
         // eslint-disable-next-line react-hooks/exhaustive-deps -- the 500ms debounce must fire only on searchQuery change, and adding fetchChallans's per-render identity would cause an infinite refetch loop
     }, [searchQuery]);
 
-    const filteredChallans = challans;
+    const filteredChallans = challans.filter((ch) => {
+        if (!unbilledOnly) return true;
+        return (
+            ch.status !== "cancelled" &&
+            ch.challan_type !== "stock_transfer" &&
+            ch.challan_type !== "sale_return" &&
+            !ch.invoice_id &&
+            ch.billed_status !== "billed" &&
+            ch.billed_status !== "not_applicable"
+        );
+    });
 
     return (
         <div className="flex flex-col h-full overflow-hidden bg-bg-navy">
@@ -161,6 +172,15 @@ export default function ChallansPage() {
                                 <option key={key} value={key}>{label}</option>
                             ))}
                         </select>
+
+                        <Button
+                            type="button"
+                            variant={unbilledOnly ? "default" : "outline"}
+                            onClick={() => setUnbilledOnly((v) => !v)}
+                            className="h-11"
+                        >
+                            Unbilled Only
+                        </Button>
                     </div>
                 </div>
 

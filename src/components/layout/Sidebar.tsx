@@ -85,6 +85,8 @@ const navGroups: NavItem[] = [
         label: "Purchases",
         children: [
             { href: "/purchase", icon: <Package size={18} />, label: "Purchase Orders" },
+            { href: "/purchase/bills", icon: <FileText size={18} />, label: "Purchase Bills" },
+            { href: "/purchase/debit-notes", icon: <Undo2 size={18} />, label: "Debit Notes" },
             { href: "/vendors", icon: <Users size={18} />, label: "Vendors" },
         ],
     },

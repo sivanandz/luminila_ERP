@@ -248,14 +248,24 @@ export function canActOnTenant(ownerEmail?: string | null, client: PocketBase = 
 // rule denial as a 404 — stamping PATCH bodies broke every update
 // (last_login, chat metadata, read receipts) while GETs kept working.
 pb.beforeSend = function (url, options) {
+    if (isSuperuserSession()) return { url, options };
     const accountEmail = accountScopeEmail();
-    const isCreate = options.method === 'POST';
-    if (isCreate && accountEmail && !isSuperuserSession()) {
+    if (options.method === 'POST') {
+        if (!accountEmail) return { url, options };
         if (options.body && typeof options.body === 'object' && !(options.body instanceof FormData)) {
             (options.body as Record<string, unknown>).account_email = accountEmail;
         } else if (options.body instanceof FormData) {
             options.body.set('account_email', accountEmail);
         }
+        return { url, options };
+    }
+    // A tenant session cannot change a row's owner, so the key is dropped from
+    // every other method however it got there (a caller spreading the loaded
+    // record into an update used to turn that update into a 404).
+    if (options.body && typeof options.body === 'object' && !(options.body instanceof FormData)) {
+        delete (options.body as Record<string, unknown>).account_email;
+    } else if (options.body instanceof FormData) {
+        options.body.delete('account_email');
     }
     return { url, options };
 };
@@ -402,8 +412,9 @@ export async function resetPocketBaseClientState(): Promise<void> {
     pb.authStore.clear();
     if (typeof window !== "undefined") {
         try {
-            localStorage.removeItem(TENANT_HINT_KEY);
+            // The scoped key is derived from the hint, so it must be read first.
             const scopedKey = tenantScopedUrlKey();
+            localStorage.removeItem(TENANT_HINT_KEY);
             if (scopedKey) localStorage.removeItem(scopedKey);
             localStorage.removeItem("PB_CUSTOM_URL");
         } catch {

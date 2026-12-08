@@ -25,7 +25,13 @@ import {
 import { Badge } from "@/components/ui/badge";
 
 import { getStockReport, exportToCSV, printReport, type StockReportRow } from "@/lib/reports";
+import { getGodownStockSummary, type GodownSummaryRow } from "@/lib/multi-location";
+import { getCostLayersForTenant } from "@/lib/cost-layers";
+import { computeStockValuationByMethod, type CostLayer, type ValuationMethod } from "@/lib/valuation";
 import { formatINR } from "@/lib/gst";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Building2, ArrowLeftRight } from "lucide-react";
 
 // Summary shape returned by getStockReport(); fields are optional because the
 // state starts empty before the report loads.
@@ -41,14 +47,23 @@ export default function StockReportPage() {
     const [loading, setLoading] = useState(true);
     const [rows, setRows] = useState<StockReportRow[]>([]);
     const [summary, setSummary] = useState<StockReportSummary>({});
+    const [godowns, setGodowns] = useState<GodownSummaryRow[]>([]);
+    const [costLayersMap, setCostLayersMap] = useState<Map<string, CostLayer[]>>(new Map());
+    const [valuationMethod, setValuationMethod] = useState<ValuationMethod>("weighted_avg");
     const [search, setSearch] = useState("");
     const [showLowStock, setShowLowStock] = useState(false);
 
     const loadReport = async () => {
         setLoading(true);
-        const { rows, summary } = await getStockReport();
+        const [{ rows, summary }, godownSummary, layers] = await Promise.all([
+            getStockReport(),
+            getGodownStockSummary().catch(() => []),
+            getCostLayersForTenant().catch(() => new Map<string, CostLayer[]>()),
+        ]);
         setRows(rows);
         setSummary(summary);
+        setGodowns(godownSummary);
+        setCostLayersMap(layers);
         setLoading(false);
     };
 
@@ -57,7 +72,23 @@ export default function StockReportPage() {
         loadReport();
     }, []);
 
-    const filteredRows = rows.filter((row) => {
+    const valuedRows = rows.map((row) => {
+        if (valuationMethod === "weighted_avg") return row;
+        const layers = costLayersMap.get(row.variantId) || [];
+        const calc = computeStockValuationByMethod({
+            method: valuationMethod,
+            layers,
+            currentQty: row.currentStock,
+            weightedAvgCost: row.unitCost,
+        });
+        return {
+            ...row,
+            unitCost: calc.unitCost,
+            stockValue: calc.stockValue,
+        };
+    });
+
+    const filteredRows = valuedRows.filter((row) => {
         if (showLowStock && row.currentStock >= row.reorderLevel) return false;
         if (search) {
             const query = search.toLowerCase();
@@ -102,6 +133,17 @@ export default function StockReportPage() {
                             className="w-full bg-card sm:w-64"
                         />
                         <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
+                            <Select value={valuationMethod} onValueChange={(v) => v && setValuationMethod(v as ValuationMethod)}>
+                                <SelectTrigger className="h-9 w-full sm:h-8 sm:w-40 bg-card">
+                                    <SelectValue placeholder="Valuation" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    <SelectItem value="weighted_avg">Weighted Avg</SelectItem>
+                                    <SelectItem value="fifo">FIFO</SelectItem>
+                                    <SelectItem value="lifo">LIFO</SelectItem>
+                                    <SelectItem value="last_purchase">Last Purchase</SelectItem>
+                                </SelectContent>
+                            </Select>
                             <Button
                                 variant={showLowStock ? "default" : "outline"}
                                 onClick={() => setShowLowStock(!showLowStock)}
@@ -172,7 +214,17 @@ export default function StockReportPage() {
                     </Card>
                 </div>
 
-                {/* Table */}
+                {/* Tabs: All Items vs By Godown */}
+                <Tabs defaultValue="items" className="space-y-4">
+                    <TabsList>
+                        <TabsTrigger value="items">All Items ({filteredRows.length})</TabsTrigger>
+                        <TabsTrigger value="godowns" className="gap-1.5">
+                            <Building2 className="w-3.5 h-3.5" />
+                            By Godown ({godowns.length})
+                        </TabsTrigger>
+                    </TabsList>
+
+                    <TabsContent value="items">
                 <Card className="bg-card border-border">
                     <CardContent className="pt-6">
                         <div id="stock-report-table">
@@ -248,6 +300,75 @@ export default function StockReportPage() {
                         </div>
                     </CardContent>
                 </Card>
+                    </TabsContent>
+
+                    <TabsContent value="godowns">
+                        <Card className="bg-card border-border">
+                            <CardContent className="pt-6">
+                                <div className="flex items-center justify-between mb-4">
+                                    <div>
+                                        <h3 className="font-semibold text-base">Godown &amp; Counter Stock Summary</h3>
+                                        <p className="text-xs text-muted-foreground">Authoritative per-location stock balances &amp; cost valuation</p>
+                                    </div>
+                                    <Button variant="outline" size="sm" onClick={() => router.push("/inventory")}>
+                                        <ArrowLeftRight className="w-4 h-4 mr-2" />
+                                        Transfer Stock
+                                    </Button>
+                                </div>
+                                {loading ? (
+                                    <div className="text-center py-12 text-muted-foreground">Loading...</div>
+                                ) : godowns.length === 0 ? (
+                                    <div className="text-center py-12 text-muted-foreground">No godowns configured</div>
+                                ) : (
+                                    <Table>
+                                        <TableHeader>
+                                            <TableRow className="border-border">
+                                                <TableHead>Godown / Counter</TableHead>
+                                                <TableHead>Code</TableHead>
+                                                <TableHead>Type</TableHead>
+                                                <TableHead className="text-right">Active SKUs</TableHead>
+                                                <TableHead className="text-right">Total Units</TableHead>
+                                                <TableHead className="text-right">Low Stock</TableHead>
+                                                <TableHead className="text-right">Stock Value</TableHead>
+                                            </TableRow>
+                                        </TableHeader>
+                                        <TableBody>
+                                            {godowns.map((g) => (
+                                                <TableRow key={g.location.id} className="border-border">
+                                                    <TableCell className="font-medium">
+                                                        <div style={{ paddingLeft: `${g.depth * 18}px` }} className="flex items-center gap-2">
+                                                            {g.depth > 0 && <span className="text-muted-foreground">↳</span>}
+                                                            <span>{g.location.name}</span>
+                                                            {g.location.is_default && (
+                                                                <Badge variant="outline" className="text-[10px]">Default</Badge>
+                                                            )}
+                                                        </div>
+                                                    </TableCell>
+                                                    <TableCell className="font-mono text-xs">{g.location.code}</TableCell>
+                                                    <TableCell className="capitalize text-xs text-muted-foreground">
+                                                        {g.location.type.replace("_", " ")}
+                                                    </TableCell>
+                                                    <TableCell className="text-right font-mono">{g.skuCount}</TableCell>
+                                                    <TableCell className="text-right font-mono font-semibold">{g.totalUnits}</TableCell>
+                                                    <TableCell className="text-right font-mono">
+                                                        {g.lowStockCount > 0 ? (
+                                                            <Badge className="bg-yellow-500/20 text-yellow-400">{g.lowStockCount}</Badge>
+                                                        ) : (
+                                                            <span className="text-muted-foreground">0</span>
+                                                        )}
+                                                    </TableCell>
+                                                    <TableCell className="text-right font-mono font-semibold text-primary">
+                                                        {formatINR(g.stockValue)}
+                                                    </TableCell>
+                                                </TableRow>
+                                            ))}
+                                        </TableBody>
+                                    </Table>
+                                )}
+                            </CardContent>
+                        </Card>
+                    </TabsContent>
+                </Tabs>
             </div>
         </div>
     );

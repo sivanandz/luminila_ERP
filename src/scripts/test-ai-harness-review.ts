@@ -405,8 +405,9 @@ test('REQ-2: non-http schemes, credential URLs and CRLF headers are rejected', (
         () => buildChatCompletionRequest(makeProvider({ baseUrl: 'file:///etc/passwd' }), { messages: [] }),
         /http or https/i
     );
+    // https so the cleartext rule (AI-20) does not reject it before the credentials check.
     assert.throws(
-        () => buildChatCompletionRequest(makeProvider({ baseUrl: 'http://user:pass@host/v1' }), { messages: [] }),
+        () => buildChatCompletionRequest(makeProvider({ baseUrl: 'https://user:pass@host/v1' }), { messages: [] }),
         /credentials/i
     );
     assert.throws(() => sanitizeHeaderValue('X-Test', 'a\r\nInjected: 1'), /line break/i);
@@ -639,6 +640,8 @@ test('SESSIONS-1: conversation listing and event loading are tenant+creator filt
 
 test('SESSIONS-2: APPEND payload never carries key material', async () => {
     const { client, calls } = fakeClient({
+        // appendEvent checks the conversation's tenant before writing (AI-11).
+        ai_conversations: { getOne: () => ({ id: 'conv_1', account_email: 'owner@shop.test' }) },
         ai_events: {
             create: (data: Record<string, unknown>) => ({ id: 'evt_1', created: 'now', ...data }),
         },
@@ -650,7 +653,7 @@ test('SESSIONS-2: APPEND payload never carries key material', async () => {
         seq: 1,
         event: { type: 'tool/result', callId: 'call_1', name: 'get_store_overview', status: 'ok', summary: 'fine' },
     });
-    const payload = calls[0].args[0] as Record<string, unknown>;
+    const payload = calls.find((call) => call.method === 'create')?.args[0] as Record<string, unknown>;
     assert.equal('api_key' in payload, false);
     assert.equal(payload.account_email, 'owner@shop.test');
     assert.equal(payload.tool_call_id, 'call_1');
@@ -702,7 +705,11 @@ test('PROVIDER-3: keys encrypt at rest and decrypt only with the configured secr
     assert.equal(rowToProvider(row, env).apiKey, CANARY_KEY);
 
     assert.throws(() => encryptProviderKey(CANARY_KEY, {} as NodeJS.ProcessEnv), /AI_SECRET_KEY/);
+    // A missing secret is a distinct failure from a wrong one (AI-30).
     assert.throws(() => rowToProvider(row, {} as NodeJS.ProcessEnv), (error: unknown) =>
+        error instanceof AiConfigError && error.code === 'missing_secret_key');
+    const otherKey = { AI_SECRET_KEY: crypto.randomBytes(32).toString('hex') } as NodeJS.ProcessEnv;
+    assert.throws(() => rowToProvider(row, otherKey), (error: unknown) =>
         error instanceof AiConfigError && error.code === 'provider_key_undecryptable');
 });
 
@@ -743,9 +750,8 @@ test('TOOLS-3: create_customer stamps the session tenant and ignores a model-sup
     assert.ok(createCustomer, 'create_customer tool exists');
     const { client, calls } = fakeClient({
         customers: {
-            getFirstListItem: () => {
-                throw new Error('not found');
-            },
+            // The dedupe lookup pages through getList (AI-7); an empty page is "no such customer".
+            getList: () => ({ items: [], totalItems: 0 }),
             create: (data: Record<string, unknown>) => ({ id: 'cust_new', ...data }),
         },
     });
@@ -886,7 +892,8 @@ test('REGRESSION-F03 (S2): findRecordById fails closed on a record without accou
                 const unstamped = { id: 'prod_legacy', name: 'unstamped', account_email: '' };
                 if (!filter.includes('account_email="owner@shop.test"')) throw new Error('missing tenant clause');
                 // Emulate the server: the filter cannot match an unstamped row for this tenant.
-                if (String(unstamped.account_email) !== 'owner@shop.test') throw new Error('404');
+                // Only a real PB 404 means "not found" (AI-15), so carry the status like the SDK does.
+                if (String(unstamped.account_email) !== 'owner@shop.test') throw Object.assign(new Error('404'), { status: 404 });
                 return unstamped;
             },
         },
@@ -903,10 +910,13 @@ test('REGRESSION-F04 (S2): add_order_note never destroys existing internal notes
     // Distinguishable header so a front-truncation is visible even when the body
     // is made of the same character.
     const existing = `HEADER-MUST-SURVIVE|${'A'.repeat(3_980)}`;
+    // In-memory row so the post-write read-back (AI-3) returns what update stored.
+    let order = { id: 'order_1', order_number: 'SO-1', internal_notes: existing };
     const { client, calls } = fakeClient({
         sales_orders: {
-            getFirstListItem: () => ({ id: 'order_1', order_number: 'SO-1', internal_notes: existing }),
-            update: (id: string, data: Record<string, unknown>) => ({ id, ...data }),
+            getFirstListItem: () => order,
+            update: (id: string, data: Record<string, unknown>) => (order = { ...order, id, ...data }),
+            getOne: () => order,
         },
     });
     await addNote.execute(

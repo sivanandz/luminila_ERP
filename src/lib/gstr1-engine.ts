@@ -325,6 +325,18 @@ export function compileGstr1Payload(
             `GSTR-1 compilation stopped: ${missingItems.join(', ')} has no line items, so the GST rate and HSN cannot be derived. Add the invoice lines and recompile.`
         );
     }
+    // INV-GST-3: a note must name the invoice it amends. Filing a placeholder
+    // ("INV-ORIG") is rejected by GSTN, and guessing the reference would file
+    // wrong data under the GSTIN.
+    const unreferencedNotes = creditNotes
+        .filter((cn) => cn.status !== 'cancelled' && cn.status !== 'draft')
+        .filter((cn) => !String(cn.original_invoice_number || '').trim())
+        .map((cn) => `${cn.invoice_type === 'debit_note' ? 'Debit' : 'Credit'} note ${cn.invoice_number || cn.id}`);
+    if (unreferencedNotes.length > 0) {
+        throw new Gstr1CompileError(
+            `GSTR-1 compilation stopped: ${unreferencedNotes.join(', ')} has no original invoice reference. Link the note to its invoice and recompile.`
+        );
+    }
 
     // Document numbers tracker. Drafts were never issued; cancelled documents
     // stay in the range so Table 13 can report them (FIN-18).
@@ -333,9 +345,11 @@ export function compileGstr1Payload(
     const issuedInvoices = regularInvoices.filter(i => i.status !== 'draft');
     const issuedNotes = creditNotes.filter(i => i.status !== 'draft');
     const invoiceNumbers = sortInvoiceNumbers(issuedInvoices.map(i => i.invoice_number).filter(Boolean));
-    const creditNoteNumbers = sortInvoiceNumbers(issuedNotes.map(i => i.invoice_number).filter(Boolean));
+    const creditNoteNumbers = sortInvoiceNumbers(issuedNotes.filter(i => i.invoice_type !== 'debit_note').map(i => i.invoice_number).filter(Boolean));
+    const debitNoteNumbers = sortInvoiceNumbers(issuedNotes.filter(i => i.invoice_type === 'debit_note').map(i => i.invoice_number).filter(Boolean));
     const cancelledInvoices = issuedInvoices.filter(i => i.status === 'cancelled').length;
-    const cancelledCreditNotes = issuedNotes.filter(i => i.status === 'cancelled').length;
+    const cancelledCreditNotes = issuedNotes.filter(i => i.status === 'cancelled' && i.invoice_type !== 'debit_note').length;
+    const cancelledDebitNotes = issuedNotes.filter(i => i.status === 'cancelled' && i.invoice_type === 'debit_note').length;
 
     // Process Regular Invoices
     for (const inv of regularInvoices) {
@@ -562,7 +576,7 @@ export function compileGstr1Payload(
                 nt_num: cn.invoice_number,
                 nt_dt: cnDate,
                 ntty,
-                inum: cn.original_invoice_number || 'INV-ORIG',
+                inum: String(cn.original_invoice_number),
                 idt: origDate,
                 val: cnValue,
                 itms: cnItems,
@@ -573,7 +587,7 @@ export function compileGstr1Payload(
                 nt_num: cn.invoice_number,
                 nt_dt: cnDate,
                 ntty,
-                inum: cn.original_invoice_number || 'INV-ORIG',
+                inum: String(cn.original_invoice_number),
                 idt: origDate,
                 val: cnValue,
                 pos,
@@ -609,6 +623,22 @@ export function compileGstr1Payload(
                 totnum: creditNoteNumbers.length,
                 canc: cancelledCreditNotes,
                 net_issue: creditNoteNumbers.length - cancelledCreditNotes,
+            }],
+        });
+    }
+    // INV-GST-3: debit notes are their own document class (GSTN doc_num 5), not
+    // extra rows inside the Credit Note range.
+    if (debitNoteNumbers.length > 0) {
+        docSections.push({
+            doc_num: 5,
+            doc_typ: 'Debit Note',
+            docs: [{
+                num: 1,
+                from: debitNoteNumbers[0],
+                to: debitNoteNumbers[debitNoteNumbers.length - 1],
+                totnum: debitNoteNumbers.length,
+                canc: cancelledDebitNotes,
+                net_issue: debitNoteNumbers.length - cancelledDebitNotes,
             }],
         });
     }

@@ -4,6 +4,7 @@
  */
 
 import { accountScopeEmail, canActOnTenant, pb, sanitizeFilter } from './pocketbase';
+import { pbBound } from './analytics-v2/range';
 import { adjustPoints } from './loyalty';
 
 /** `&& account_email = "…"` for tenant-scoped reads under a superuser client (CRM-01). */
@@ -42,6 +43,8 @@ export interface Customer {
     tags?: string[]; // Stored as JSON or array depending on PB setup. Assuming JSON/Array.
     loyalty_points: number;
     store_credit: number;
+    opening_balance?: number;
+    price_level?: string;
     total_spent: number;
     total_orders: number;
     preferred_contact: 'phone' | 'email' | 'whatsapp';
@@ -283,7 +286,10 @@ export async function getCustomerPurchases(customerId: string): Promise<Customer
         const records = await pb.collection('sales').getList<SaleSummary>(1, 50, {
             filter: `customer="${sanitizeFilter(customerId)}"${tenantClause()}`,
             sort: '-created',
-            expand: 'sale_items(sale)' // Logic for count might be complex if items are separate collection
+            // SYS-2.12: `sales` has no `sale_items` relation field; the
+            // back-relation is named `sale_items_via_sale`, and the old name made
+            // PocketBase reject the whole query.
+            expand: 'sale_items_via_sale'
         });
 
         // PocketBase doesn't support reverse-expand in list queries easily.
@@ -442,7 +448,7 @@ export async function getCustomerStats(): Promise<{
         const thisMonth = new Date();
         thisMonth.setDate(1);
         thisMonth.setHours(0, 0, 0, 0);
-        const thisMonthStr = thisMonth.toISOString();
+        const thisMonthStr = pbBound(thisMonth.toISOString());
 
         const newResult = await pb.collection('customers').getList(1, 1, {
             filter: `created >= "${thisMonthStr}"${tenantClause()}`

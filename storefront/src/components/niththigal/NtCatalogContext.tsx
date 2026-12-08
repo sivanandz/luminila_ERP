@@ -47,6 +47,9 @@ export function NtCatalogProvider({
     const refresh = useCallback(async () => {
         try {
             const list = await getStorefrontCatalog();
+            // SF-11: an empty result means the ERP is unreachable, not that the
+            // shop is empty — blanking the page on every outage hides the shop.
+            if (list.length === 0) return;
             const sorted = sortCatalogProducts(list);
             setProducts(sorted);
             setSlugByProductId(buildProductSlugIndex(sorted));

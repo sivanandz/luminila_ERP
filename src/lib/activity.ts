@@ -4,6 +4,7 @@
  */
 
 import { pb, accountScopeEmail, ensureAuth, sanitizeFilter } from './pocketbase';
+import { pbBound } from './analytics-v2/range';
 import { normalizeDateBounds } from './utils';
 
 // ===========================================
@@ -263,11 +264,11 @@ export async function getActivityStats(): Promise<{
         weekAgo.setDate(weekAgo.getDate() - 7);
 
         const todayLogs = await pb.collection('activity_logs').getList(1, 1, {
-            filter: `${tenantClause} && created>="${today.toISOString()}"`,
+            filter: `${tenantClause} && created>="${pbBound(today.toISOString())}"`,
         });
 
         const weekLogs = await pb.collection('activity_logs').getFullList<ActivityLogRecord>({
-            filter: `${tenantClause} && created>="${weekAgo.toISOString()}"`,
+            filter: `${tenantClause} && created>="${pbBound(weekAgo.toISOString())}"`,
         });
 
         const byAction: Record<string, number> = {};

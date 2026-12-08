@@ -7,7 +7,7 @@
 
 import type PocketBase from 'pocketbase';
 import type { RecordModel } from 'pocketbase';
-import { dayKey as localDayKey } from '@/lib/analytics-v2/range';
+import { dayKey as localDayKey, pbBound } from '@/lib/analytics-v2/range';
 
 /** Escape a value for a PocketBase filter string (same rule as lib/pocketbase). */
 export function escapeFilterValue(value: string): string {
@@ -49,9 +49,10 @@ export interface DateWindow {
 export function rollingWindow(days: number, now: Date): DateWindow {
     const clamped = Math.min(365, Math.max(1, Math.trunc(days || 1)));
     const from = new Date(now.getTime() - clamped * 24 * 60 * 60 * 1000);
-    const toIso = now.toISOString();
+    // SYS-3: both bounds go straight into PocketBase filters.
+    const toIso = pbBound(now.toISOString());
     return {
-        fromIso: from.toISOString(),
+        fromIso: pbBound(from.toISOString()),
         toIso,
         fromDate: localDayKey(from),
         toDate: localDayKey(now),

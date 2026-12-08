@@ -5,6 +5,7 @@
  */
 
 import { pb, getCurrentTenantEmail, getTenantStorageKey, sanitizeFilter } from "./pocketbase";
+import { pbBound } from "./analytics-v2/range";
 import { Customer } from "./customers";
 import { computeRFMAnalysis, getDaysUntilMilestone } from "./crm-rfm";
 import { getHumanizedJitterDelayMs } from "./whatsapp-broadcast";
@@ -172,9 +173,9 @@ export async function getEligibleRecipientsForFlow(
     // the branch below can match them without an N+1 query (CRM-13).
     let deliveredPhones = new Set<string>();
     if (flowId === "post_delivery_review") {
-        const since = new Date(
+        const since = pbBound(new Date(
             Date.now() - Math.max(1, flow.triggerDaysOffset) * 24 * 60 * 60 * 1000
-        ).toISOString();
+        ).toISOString());
         const delivered = await pb
             .collection("sales_orders")
             .getFullList<{ customer_phone?: string }>({
@@ -271,7 +272,7 @@ export async function scanAndDispatchLifecycleTriggers(): Promise<{
     const tenant = getCurrentTenantEmail();
     // Birthday and anniversary flows must be allowed to fire again next year,
     // so the duplicate window is 30 days, not "ever" (CRM-09).
-    const dedupeSince = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const dedupeSince = pbBound(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString());
 
     for (const flow of enabledFlows) {
         const recipients = await getEligibleRecipientsForFlow(flow.id);
@@ -351,7 +352,7 @@ export async function dispatchCustomRecipientsMessages(
     const flow = cachedFlowConfigs.find((f) => f.id === flowId);
     const campaignTag = flow ? `Lifecycle: ${flow.name}` : `Lifecycle: Custom Trigger`;
     const tenant = getCurrentTenantEmail();
-    const dedupeSince = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const dedupeSince = pbBound(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString());
 
     for (const r of recipients) {
         if (!r.phone || !r.message.trim()) {

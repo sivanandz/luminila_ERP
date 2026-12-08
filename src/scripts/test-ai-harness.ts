@@ -240,7 +240,7 @@ test('chat request carries auth, tools, usage option and token parameter', () =>
         stream: true,
     });
     assert.equal(request.url, 'https://api.example.com/v1/chat/completions');
-    assert.equal(request.headers.Authorization, 'Bearer sk-test-secret-12345');
+    assert.equal(request.headers.Authorization, `Bearer ${provider.apiKey}`);
     assert.equal(request.headers['X-Org'], 'luminila');
     assert.equal(request.body.stream, true);
     assert.deepEqual(request.body.stream_options, { include_usage: true });

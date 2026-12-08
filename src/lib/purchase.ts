@@ -6,6 +6,8 @@
 import { accountScopeEmail, pb, sanitizeFilter } from './pocketbase';
 import { getNextSequenceNumber, createWithUniqueRetry } from './sequence-generator';
 import { normalizeDateBounds } from './utils';
+import { allocateStockToLocations, adjustLocationStock, type LocationSplitInput } from './multi-location';
+import { recordCostLayerReceipt } from './cost-layers';
 import type { PBRecord, Product, Vendor } from '@/types/database';
 
 /** `&& account_email = "…"` for tenant-scoped reads under a superuser client (INV-03). */
@@ -109,6 +111,8 @@ export interface GRNItem {
     quantity_received: number;
     quantity_rejected: number;
     rejection_reason?: string;
+    location_id?: string;
+    location_splits?: LocationSplitInput[];
     variant?: {
         id: string;
         variant_name: string;
@@ -726,7 +730,28 @@ export async function cancelPurchaseOrder(id: string): Promise<void> {
 // GOODS RECEIVED NOTE (GRN)
 // ===========================================
 
+/** INV-GST-2: refuse a bare id that belongs to another tenant. */
+async function requireOwnedRecord(collection: string, id: string, label: string): Promise<void> {
+    const tenant = accountScopeEmail();
+    if (!tenant) throw new Error(`No tenant account resolved; ${label.toLowerCase()} changes are unavailable.`);
+    const record = await pb
+        .collection(collection)
+        .getOne<{ id: string; account_email?: string }>(id)
+        .catch(() => null);
+    if (!record) throw new Error(`${label} not found.`);
+    if (record.account_email && record.account_email !== tenant) {
+        throw new Error(`${label} does not belong to this store.`);
+    }
+}
+
 export async function createGRN(grn: Omit<GoodsReceivedNote, 'id' | 'grn_number' | 'created_at'>): Promise<GoodsReceivedNote> {
+    // INV-GST-2: the PO and every item variant arrive as bare ids. Prove they
+    // belong to this store before the first write; a tenant client bypasses the
+    // PocketBase rules, so the rule layer is not the guard here.
+    if (grn.po_id) await requireOwnedRecord('purchase_orders', grn.po_id, 'Purchase order');
+    for (const item of grn.items) {
+        if (item.variant_id) await requireOwnedRecord('product_variants', item.variant_id, 'Product variant');
+    }
     let allocatedGrnNumber = '';
     // Insert GRN with unique retry
     const grnData = await createWithUniqueRetry(
@@ -749,12 +774,21 @@ export async function createGRN(grn: Omit<GoodsReceivedNote, 'id' | 'grn_number'
     // Fetch PO record for human-readable audit traceability in stock movements
     let poNumber = '';
     let vendorName = '';
+    let blanketPo = false;
     if (grn.po_id) {
         try {
             const poRecord = await pb.collection('purchase_orders').getOne(grn.po_id, { expand: 'vendor' });
             poNumber = poRecord.po_number || '';
             vendorName = (poRecord.expand?.vendor as { name?: string } | undefined)?.name || '';
+            // INV-GST-7: never receive against a cancelled PO.
+            if (String(poRecord.status || '').toLowerCase() === 'cancelled') {
+                throw new Error(`Purchase order ${poNumber || grn.po_id} is cancelled and cannot be received.`);
+            }
+            // A blanket PO is budget-based (no ordered quantity per line), so
+            // the over-receipt cap below does not apply to it.
+            blanketPo = String((poRecord as { po_type?: string }).po_type || '').toLowerCase() === 'blanket';
         } catch (e) {
+            if (e instanceof Error && e.message.includes('cancelled')) throw e;
             console.warn('Could not load PO record for GRN logging:', e);
         }
     }
@@ -772,12 +806,22 @@ export async function createGRN(grn: Omit<GoodsReceivedNote, 'id' | 'grn_number'
     // the reservations, the rows already written, the stock already added and
     // the GRN header created before validation (INV-06, PUR-3).
     const reservedQuantities = new Map<string, number>();
-    const appliedStock: { variantId: string; quantity: number; movementId?: string }[] = [];
+    const appliedStock: { variantId: string; quantity: number; movementId?: string; locationSplits?: LocationSplitInput[] }[] = [];
     const createdGrnItemIds: string[] = [];
     const warnings: string[] = [];
 
     const rollbackReceipt = async () => {
         for (const applied of appliedStock) {
+            if (applied.locationSplits && applied.locationSplits.length > 0) {
+                for (const split of applied.locationSplits) {
+                    await adjustLocationStock(
+                        applied.variantId,
+                        split.location_id,
+                        -split.quantity,
+                        `GRN Rollback [${allocatedGrnNumber}]`
+                    ).catch(() => {});
+                }
+            }
             await pb.collection('product_variants').update(applied.variantId, {
                 'stock_level+': -applied.quantity,
             }).catch(() => {});
@@ -833,7 +877,7 @@ export async function createGRN(grn: Omit<GoodsReceivedNote, 'id' | 'grn_number'
             const receivedAfter = Number(reserved.quantity_received || 0);
             const receivedBefore = receivedAfter - requested;
 
-            if (receivedAfter > ordered) {
+            if (receivedAfter > ordered && !blanketPo) {
                 // Put the reservation back before deciding what is allowed.
                 await pb.collection('purchase_order_items').update(item.po_item_id, {
                     'quantity_received+': -requested,
@@ -871,12 +915,17 @@ export async function createGRN(grn: Omit<GoodsReceivedNote, 'id' | 'grn_number'
                 quantity_received: item.quantity_received,
                 quantity_rejected: item.quantity_rejected || 0,
                 rejection_reason: item.rejection_reason || '',
+                location_id: item.location_id || '',
+                location_splits: item.location_splits || null,
             });
             createdGrnItemIds.push(itemRecord.id);
 
             // Update stock level for the variant
             if (item.variant_id && item.quantity_received > 0) {
                 try {
+                    const currentVariant = await pb.collection('product_variants').getOne<{ stock_level?: number; product?: string }>(item.variant_id);
+                    const stockBefore = Math.max(0, Number(currentVariant.stock_level) || 0);
+
                     await pb.collection('product_variants').update(item.variant_id, {
                         'stock_level+': item.quantity_received,
                     });
@@ -889,17 +938,39 @@ export async function createGRN(grn: Omit<GoodsReceivedNote, 'id' | 'grn_number'
                         quantity: Number(item.quantity_received),
                     });
 
+                    const appliedSplits = await allocateStockToLocations({
+                        variantId: item.variant_id,
+                        productId: currentVariant.product,
+                        splits: item.location_splits,
+                        fallbackLocationId: item.location_id,
+                        totalQty: Number(item.quantity_received),
+                        reason: `GRN #${allocatedGrnNumber} Inward`,
+                        globalStockBefore: stockBefore,
+                    });
+                    appliedStock[appliedStock.length - 1].locationSplits = appliedSplits;
+
                     // Log stock movement with account_email & PO metadata for full bidirectional traceability
                     const movement = await pb.collection('stock_movements').create({
                         variant: item.variant_id,
                         movement_type: 'purchase',
                         quantity: item.quantity_received,
+                        unit_cost: item.po_item?.unit_price ?? 0,
                         reference_id: grnData.id,
                         source: 'grn',
                         notes: `PO #${poNumber || 'PO'} | GRN #${allocatedGrnNumber} | Received ${item.quantity_received} units from ${vendorName || 'Vendor'}`,
                         account_email: accountEmail,
                     });
                     appliedStock[appliedStock.length - 1].movementId = movement.id;
+
+                    await recordCostLayerReceipt({
+                        variantId: item.variant_id,
+                        productId: currentVariant.product,
+                        receiptDate: grn.received_date,
+                        sourceType: 'grn',
+                        sourceRef: allocatedGrnNumber,
+                        quantity: Number(item.quantity_received),
+                        unitCost: Number(item.po_item?.unit_price || 0),
+                    });
                 } catch (err) {
                     console.error('Error updating stock for variant:', item.variant_id, err);
                     throw new Error(
@@ -1073,6 +1144,9 @@ export async function getGRNsForPO(poId: string): Promise<GoodsReceivedNote[]> {
 
 /** Link an unlinked PO Item directly to an existing product variant */
 export async function linkPOItemToVariant(poItemId: string, variantId: string): Promise<void> {
+    // INV-GST-2: both ids are caller-supplied bare ids.
+    await requireOwnedRecord('purchase_order_items', poItemId, 'Purchase order item');
+    await requireOwnedRecord('product_variants', variantId, 'Product variant');
     await pb.collection('purchase_order_items').update(poItemId, {
         variant: variantId,
     });
@@ -1108,6 +1182,8 @@ export async function quickCreateInventoryProductForPOItem(
     productRecord: Record<string, unknown>;
     variantRecord: Record<string, unknown>;
 }> {
+    // INV-GST-2: the PO item arrives as a bare id; prove it belongs here.
+    if (poItemId) await requireOwnedRecord('purchase_order_items', poItemId, 'Purchase order item');
     const accountEmail = accountScopeEmail();
     const generatedSku = details.sku?.trim() || `SKU-${Date.now().toString(36).toUpperCase()}`;
     const basePrice = details.base_price && details.base_price > 0
@@ -1119,7 +1195,10 @@ export async function quickCreateInventoryProductForPOItem(
     if (details.category?.trim() && details.category !== '__custom__') {
         const catName = details.category.trim();
         try {
-            const existingCat = await pb.collection('categories').getFirstListItem(`name = "${catName}"`);
+            const existingCat = await pb.collection('categories').getFirstListItem(
+                // INV-GST-2: escape the name and scope the match to this store.
+                `name = "${sanitizeFilter(catName)}"${tenantClause()}`
+            );
             categoryId = existingCat.id;
         } catch {
             try {

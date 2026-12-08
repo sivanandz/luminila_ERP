@@ -76,11 +76,13 @@ const nextConfig: NextConfig = {
             key: "Content-Security-Policy",
             value: [
               "default-src 'self'",
-              `script-src 'self' 'unsafe-inline'${isProd ? '' : " 'unsafe-eval'"}`,
+              // Razorpay Checkout loads its own script and runs in its own frames.
+              `script-src 'self' 'unsafe-inline' https://checkout.razorpay.com${isProd ? '' : " 'unsafe-eval'"}`,
               "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
               "img-src 'self' data: blob: https: http://localhost:* http://127.0.0.1:*",
               "font-src 'self' data: https://fonts.gstatic.com",
               "connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* https:",
+              "frame-src 'self' https://checkout.razorpay.com https://api.razorpay.com",
               "frame-ancestors 'none'",
               "object-src 'none'",
               "base-uri 'self'",

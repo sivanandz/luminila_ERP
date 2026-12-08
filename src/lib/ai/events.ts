@@ -258,8 +258,10 @@ export function trimModelHistory(messages: AiModelMessage[], charBudget?: number
     let flattened = units.slice(startIndex).flat();
     while (flattened.length > 1 && flattened[0].role === 'tool') flattened = flattened.slice(1);
     // Keep the current request: prefer the window from the last user message.
+    // AI-2: only when the window is still over budget — trimming unconditionally
+    // discarded every earlier turn, so the model never saw the conversation.
     const lastUserIndex = flattened.reduce((index, message, position) => (message.role === 'user' ? position : index), -1);
-    if (lastUserIndex > 0) flattened = flattened.slice(lastUserIndex);
+    if (total > charBudget && lastUserIndex > 0) flattened = flattened.slice(lastUserIndex);
     while (flattened.length > 1 && flattened[0].role === 'tool') flattened = flattened.slice(1);
     return flattened;
 }

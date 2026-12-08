@@ -35,6 +35,7 @@ import {
     SelectValue,
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
+import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
 import { toast } from "sonner";
 
 import {
@@ -135,6 +136,7 @@ export default function ActivityPage() {
     };
 
     return (
+        <ProtectedRoute resource="activity" action="read">
         <div className="flex flex-col h-full overflow-hidden">
             <Header title="Activity Log" subtitle="System audit trail" />
 
@@ -288,6 +290,7 @@ export default function ActivityPage() {
                 </Card>
             </div>
         </div>
+        </ProtectedRoute>
     );
 }
 

@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
-import { useCart } from "@/context/CartContext";
+import { useCart, cartLineUnitPrice } from "@/context/CartContext";
 import { submitStorefrontOrder, formatWhatsAppCartMessage, OrderSubmissionError, cartLineKey, prepareStorefrontOrder, confirmStorefrontPayment } from "@/lib/pocketbase";
 import { checkShiprocketPincode, CourierServiceability } from "@/lib/shiprocket";
 import { openRazorpayCheckout } from "@/lib/razorpay";
@@ -71,7 +71,7 @@ export default function CheckoutPage() {
     // Payment Selection
     const [paymentMethod, setPaymentMethod] = useState<"razorpay_online" | "whatsapp_concierge" | "cod">("razorpay_online");
     const [isSubmitting, setIsSubmitting] = useState(false);
-    const [completedOrder, setCompletedOrder] = useState<{ txnId: string; courier: string } | null>(null);
+    const [completedOrder, setCompletedOrder] = useState<{ txnId: string; courier: string; total: number } | null>(null);
 
     // Marketing consent (DPDP): captured with the order, stored on the customer.
     const [marketingConsent, setMarketingConsent] = useState(false);
@@ -229,7 +229,7 @@ export default function CheckoutPage() {
                         variantId: c.variantId,
                         sku: c.product.sku,
                         name: c.product.name,
-                        price: c.product.website_price,
+                        price: cartLineUnitPrice(c),
                         quantity: c.quantity,
                     })),
                     total: finalTotal,
@@ -271,6 +271,9 @@ export default function CheckoutPage() {
                             setCompletedOrder({
                                 txnId: result.txnId || prepared.txnId,
                                 courier: assignedCourier,
+                                // SF-13: the confirmation card must show what was
+                                // charged, not the cart total after clearCart().
+                                total: finalTotal,
                             });
                             rotateIdempotencyKey();
                             clearCart();
@@ -341,7 +344,7 @@ export default function CheckoutPage() {
             });
 
             if (result.success) {
-                setCompletedOrder({ txnId: result.txnId, courier: assignedCourier });
+                setCompletedOrder({ txnId: result.txnId, courier: assignedCourier, total: finalTotal });
                 rotateIdempotencyKey();
 
                 if (paymentMethod === "whatsapp_concierge" && hasWhatsapp) {
@@ -406,7 +409,7 @@ export default function CheckoutPage() {
                     </div>
                     <div className="flex justify-between">
                         <span className="text-slate-500">Total Amount:</span>
-                        <span className="text-[#1f2649] font-bold text-sm">₹{finalTotal.toLocaleString("en-IN")}</span>
+                        <span className="text-[#1f2649] font-bold text-sm">₹{completedOrder.total.toLocaleString("en-IN")}</span>
                     </div>
                 </div>
 
@@ -917,7 +920,7 @@ export default function CheckoutPage() {
                                     <div className="flex-1 min-w-0">
                                         <div className="font-semibold text-[#1f2649] truncate">{item.product.name}</div>
                                         <div className="text-[10px] text-slate-500 font-mono">
-                                            Qty: {item.quantity} × ₹{item.product.website_price.toLocaleString("en-IN")}
+                                            Qty: {item.quantity} × ₹{cartLineUnitPrice(item).toLocaleString("en-IN")}
                                         </div>
                                         {multiVariant && (
                                             <button
@@ -939,7 +942,7 @@ export default function CheckoutPage() {
                                         </div>
                                     </div>
                                     <div className="font-mono font-bold text-[#1f2649]">
-                                        ₹{(item.product.website_price * item.quantity).toLocaleString("en-IN")}
+                                        ₹{(cartLineUnitPrice(item) * item.quantity).toLocaleString("en-IN")}
                                     </div>
                                 </div>
                             );

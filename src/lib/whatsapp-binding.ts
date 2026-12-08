@@ -6,7 +6,7 @@
 
 import PocketBase, { type RecordModel } from 'pocketbase';
 import { pb, getPocketBaseUrl, ensureAuth, getCurrentTenantEmail, getTenantStorageKey, resolveTenantPocketBase, sanitizeFilter } from './pocketbase';
-import { isSingleAccountMode } from './deployment-mode';
+import { isMultiAccountEnabled, isSingleAccountMode } from './deployment-mode';
 
 export interface WhatsAppBinding {
     isBound: boolean;
@@ -243,6 +243,19 @@ export async function verifyAdminApproval(
     // 4. Verify user status
     if (authRecord.is_active === false) {
         return { success: false, error: 'This admin account is currently inactive.' };
+    }
+
+    // WA-2: the password was verified against the approver's own database, so in
+    // multi-account mode an Admin of another store could approve here. The
+    // approver must belong to the store this page is operating.
+    if (isMultiAccountEnabled()) {
+        const approverTenant = String(
+            (authRecord as { account_email?: string }).account_email || authRecord.email || ''
+        ).trim().toLowerCase();
+        const currentTenant = getCurrentTenantEmail();
+        if (approverTenant && currentTenant && approverTenant !== currentTenant) {
+            return { success: false, error: 'This account does not belong to this store.' };
+        }
     }
 
     // 5. Verify Admin Role in RBAC

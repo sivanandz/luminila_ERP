@@ -102,7 +102,10 @@ export function WhatsAppCatalogEditorModal({
     // WA-10: defaulting to the shared "luminila" sidecar session attached the
     // editor to whichever account last connected, not the signed-in tenant.
     const { user } = useAuth();
-    const sessionId = sessionIdProp || getTenantWhatsAppSessionId(user?.id || user?.email) || "luminila";
+    const sessionId = sessionIdProp
+        // WA-3: the sidecar session is keyed by the tenant email, not the user id.
+        || getTenantWhatsAppSessionId(getCurrentTenantEmail() !== "default" ? getCurrentTenantEmail() : user?.email)
+        || "luminila";
     // Data states
     const [loading, setLoading] = useState(false);
     const [rawCatalog, setRawCatalog] = useState<CatalogProduct[]>([]);

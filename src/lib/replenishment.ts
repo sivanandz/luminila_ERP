@@ -19,7 +19,11 @@ export interface RestockItem {
     name: string;
     currentStock: number;
     pendingPOQuantity: number;
+    pendingSOQuantity?: number;
+    netAvailable?: number;
     lowStockThreshold: number;
+    minOrderQty?: number;
+    leadTimeDays?: number;
     suggestedQuantity: number;
     unitCost: number;
     vendorId?: string;
@@ -39,6 +43,41 @@ export interface VendorRestockGroup {
 // ===========================================
 // PURE GROUPING (IO-FREE)
 // ===========================================
+
+export function computeReorderDecision(params: {
+    currentStock: number;
+    pendingPO: number;
+    pendingSO: number;
+    threshold: number;
+    minOrderQty?: number;
+    leadTimeDays?: number;
+    dailyVelocity?: number;
+}): {
+    netAvailable: number;
+    reorderPoint: number;
+    needsReorder: boolean;
+    suggestedQuantity: number;
+} {
+    const stock = Math.max(0, Number(params.currentStock) || 0);
+    const po = Math.max(0, Number(params.pendingPO) || 0);
+    const so = Math.max(0, Number(params.pendingSO) || 0);
+    const thresh = Math.max(0, Number(params.threshold) || 0);
+    const moq = Math.max(1, Number(params.minOrderQty) || 1);
+    const leadDays = Math.max(0, Number(params.leadTimeDays) || 0);
+    const velocity = Math.max(0, Number(params.dailyVelocity) || 0);
+
+    const netAvailable = stock + po - so;
+    const leadTimeDemand = Math.ceil(velocity * leadDays);
+    const reorderPoint = Math.max(thresh, leadTimeDemand);
+    const needsReorder = netAvailable <= reorderPoint;
+    if (!needsReorder) {
+        return { netAvailable, reorderPoint, needsReorder: false, suggestedQuantity: 0 };
+    }
+    const target = Math.max(15, thresh * 3, reorderPoint + leadTimeDemand);
+    const deficit = Math.max(5, target - netAvailable);
+    const suggestedQuantity = Math.max(moq, deficit);
+    return { netAvailable, reorderPoint, needsReorder: true, suggestedQuantity };
+}
 
 export function groupRestockItemsByVendor(items: RestockItem[]): VendorRestockGroup[] {
     const map = new Map<string, VendorRestockGroup>();
@@ -114,21 +153,43 @@ export async function loadReplenishmentQueue(): Promise<VendorRestockGroup[]> {
             }
         }
 
+        // 2b. Fetch open Sales Orders outbound demand (Pending SO)
+        const pendingSOByVariant = new Map<string, number>();
+        const openSOs = await pb.collection("sales_orders").getFullList<{ id: string; status: string; order_type: string }>({
+            filter: `${tenantFilter ? `${tenantFilter} && ` : ""}(order_type = "sales_order") && (status = "draft" || status = "confirmed" || status = "sent")`,
+        }).catch(() => []);
+        if (openSOs.length > 0) {
+            const openOrderIds = new Set(openSOs.map((o) => o.id));
+            const soItems = await pb.collection("sales_order_items").getFullList<{
+                order: string;
+                variant?: string;
+                quantity: number;
+            }>({ filter: tenantFilter || undefined }).catch(() => []);
+            for (const si of soItems) {
+                if (!si.variant || !openOrderIds.has(si.order)) continue;
+                pendingSOByVariant.set(si.variant, (pendingSOByVariant.get(si.variant) || 0) + (Number(si.quantity) || 0));
+            }
+        }
+
         // 3. Fetch vendor_products mapping
         const vendorProducts = await pb.collection("vendor_products").getFullList<{
             vendor: string;
             variant: string;
             vendor_price?: number;
+            lead_time_days?: number;
+            min_order_qty?: number;
         }>({
             filter: tenantFilter ? tenantFilter : undefined,
         }).catch(() => []);
 
-        const variantToVendorMap = new Map<string, { vendorId: string; vendorPrice?: number }>();
+        const variantToVendorMap = new Map<string, { vendorId: string; vendorPrice?: number; leadTimeDays?: number; minOrderQty?: number }>();
         for (const vp of vendorProducts) {
             if (vp.variant && vp.vendor) {
                 variantToVendorMap.set(vp.variant, {
                     vendorId: vp.vendor,
                     vendorPrice: vp.vendor_price ? Number(vp.vendor_price) : undefined,
+                    leadTimeDays: vp.lead_time_days ? Number(vp.lead_time_days) : undefined,
+                    minOrderQty: vp.min_order_qty ? Number(vp.min_order_qty) : undefined,
                 });
             }
         }
@@ -165,20 +226,23 @@ export async function loadReplenishmentQueue(): Promise<VendorRestockGroup[]> {
 
             const stock = Number(v.stock_level) || 0;
             const pendingPO = pendingQtyByVariant.get(v.id) || 0;
+            const pendingSO = pendingSOByVariant.get(v.id) || 0;
             const threshold = Number(v.low_stock_threshold) || 5;
+            const vpInfo = variantToVendorMap.get(v.id);
 
-            // Effective available stock accounting for pending POs
-            const effectiveStock = stock + pendingPO;
+            const decision = computeReorderDecision({
+                currentStock: stock,
+                pendingPO,
+                pendingSO,
+                threshold,
+                minOrderQty: vpInfo?.minOrderQty,
+                leadTimeDays: vpInfo?.leadTimeDays,
+            });
 
-            if (effectiveStock <= threshold) {
+            if (decision.needsReorder) {
                 const sku = prod.sku && v.sku_suffix ? `${prod.sku}-${v.sku_suffix}` : prod.sku || v.id;
-                const vpInfo = variantToVendorMap.get(v.id);
                 const vendor = vpInfo ? vendorMap.get(vpInfo.vendorId) : undefined;
                 const unitCost = vpInfo?.vendorPrice || Number(prod.cost_price) || 0;
-
-                // Suggested reorder: bring stock up to at least 3x threshold
-                const targetStock = Math.max(15, threshold * 3);
-                const suggestedQty = Math.max(5, targetStock - effectiveStock);
 
                 restockItems.push({
                     productId: prod.id,
@@ -187,8 +251,12 @@ export async function loadReplenishmentQueue(): Promise<VendorRestockGroup[]> {
                     name: prod.name || v.variant_name || "Jewellery Piece",
                     currentStock: stock,
                     pendingPOQuantity: pendingPO,
+                    pendingSOQuantity: pendingSO,
+                    netAvailable: decision.netAvailable,
                     lowStockThreshold: threshold,
-                    suggestedQuantity: suggestedQty,
+                    minOrderQty: vpInfo?.minOrderQty,
+                    leadTimeDays: vpInfo?.leadTimeDays,
+                    suggestedQuantity: decision.suggestedQuantity,
                     unitCost,
                     vendorId: vendor?.id,
                     vendorName: vendor?.name || "Unassigned Supplier",

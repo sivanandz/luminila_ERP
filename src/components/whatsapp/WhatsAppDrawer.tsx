@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { MessageCircle, X, Send, Search, Loader2, RefreshCw, Users, Radio, Building2, Megaphone } from "lucide-react";
 import { toast } from "sonner";
 import { whatsappManager, getAllChats, getChatMessages, markAsRead, getTenantWhatsAppSessionId, type WPPChat, type WPPMessage } from "@/lib/whatsapp";
+import { getCurrentTenantEmail } from "@/lib/pocketbase";
 import {
     getStoredChats,
     ensureChat,
@@ -84,8 +85,9 @@ export function WhatsAppDrawer() {
     // signed-in tenant's sidecar session instead of inheriting the shared
     // "luminila" default from whatever surface connected last.
     const tenantSessionId = useMemo(
-        () => getTenantWhatsAppSessionId(user?.id || user?.email),
-        [user?.id, user?.email]
+        // WA-3: the sidecar session is keyed by the tenant email, not the user id.
+        () => getTenantWhatsAppSessionId(getCurrentTenantEmail() !== "default" ? getCurrentTenantEmail() : user?.email),
+        [user?.email]
     );
     useEffect(() => {
         whatsappManager.setSessionId(tenantSessionId);

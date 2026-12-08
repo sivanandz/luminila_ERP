@@ -427,7 +427,7 @@ export async function generateEwayBill(request: EwayBillRequest): Promise<EwayBi
             sessionEncryptionKey!
         );
 
-        const response = await fetch(`${baseUrl}/ewayapi/`, {
+        const response = await fetch(`${baseUrl}/`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -478,7 +478,7 @@ export async function getEwayBillDetails(ewbNo: string): Promise<EwayBillDetails
     const baseUrl = getBaseUrl(config.isProduction);
 
     try {
-        const response = await fetch(`${baseUrl}/ewayapi/GetEwayBill?ewbNo=${ewbNo}`, {
+        const response = await fetch(`${baseUrl}/GetEwayBill?ewbNo=${ewbNo}`, {
             method: 'GET',
             headers: {
                 'Content-Type': 'application/json',
@@ -543,7 +543,7 @@ export async function updateEwayBillVehicle(
             sessionEncryptionKey!
         );
 
-        const response = await fetch(`${baseUrl}/ewayapi/`, {
+        const response = await fetch(`${baseUrl}/`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -593,7 +593,7 @@ export async function cancelEwayBill(
             sessionEncryptionKey!
         );
 
-        const response = await fetch(`${baseUrl}/ewayapi/`, {
+        const response = await fetch(`${baseUrl}/`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',

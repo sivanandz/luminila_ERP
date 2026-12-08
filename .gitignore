@@ -109,3 +109,8 @@ scratch/
 # leftover PocketBase verification temp dir (ACL-locked; delete manually)
 %T%/
 .dev-wpp-secret
+
+# Local-only artifacts
+vault/
+temp_*.txt
+.wiki/raw/

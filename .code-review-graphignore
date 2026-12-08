@@ -1,0 +1,24 @@
+# code-review-graph: keep the graph on hand-written source, not builds/data/generated code.
+node_modules/**
+**/node_modules/**
+.next/**
+**/.next/**
+out/**
+**/out/**
+dist/**
+**/dist/**
+coverage/**
+src-tauri/target/**
+src-tauri/gen/**
+node_modules_broken_*/**
+pocketbase/pb_data/**
+pocketbase/pb_tenants/**
+pocketbase/pb_migrations/**
+pocketbase/pb_data_test/**
+scratch/**
+.playwright-mcp/**
+.code-review-graph/**
+.mimosa/**
+.mimosa-debug.log
+*.min.js
+*.generated.ts

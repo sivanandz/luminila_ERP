@@ -22,6 +22,8 @@
 
 import { pb, getCurrentTenantEmail, sanitizeFilter } from './pocketbase';
 import { whatsappManager } from './whatsapp';
+import { pbBound } from './analytics-v2/range';
+import { isSingleAccountMode } from './deployment-mode';
 
 export const RESERVATION_HOLD_MINUTES = 10;
 export const RESERVATION_HOLD_MS = RESERVATION_HOLD_MINUTES * 60 * 1000;
@@ -198,9 +200,9 @@ export function withTenantFilter(extra?: string, tenantEmail?: string): string {
 
 function belongsToTenant(record: { account_email?: string }, tenantEmail: string): boolean {
     const stored = String(record.account_email || '').trim().toLowerCase();
-    // Rows created before account_email existed are treated as tenant-owned only
-    // when there is a single account; otherwise they are another tenant's.
-    return !stored || stored === tenantEmail;
+    // WA-9: an owner-less row is this tenant's only in single-account mode; in
+    // multi mode it belongs to another store (fail closed).
+    return stored === tenantEmail || (!stored && isSingleAccountMode());
 }
 
 /**
@@ -215,7 +217,7 @@ export async function expireStaleReservations(dropId?: string): Promise<number> 
     try {
         const stale = await pb.collection(FLASH_RESERVATION_COLLECTION).getFullList({
             filter: withTenantFilter(
-                `status = "active" && expires_at <= "${sanitizeFilter(nowIso)}"${dropId ? ` && drop = "${sanitizeFilter(dropId)}"` : ''}`,
+                `status = "active" && expires_at <= "${sanitizeFilter(pbBound(nowIso))}"${dropId ? ` && drop = "${sanitizeFilter(dropId)}"` : ''}`,
                 tenant
             ),
             fields: 'id',

@@ -242,51 +242,57 @@ export async function verifyOtp(phone: string, inputOtp: string, tenant?: string
 }> {
     const cleanPhone = normalizePhone(phone);
     const scope = normalizeTenant(tenant);
-    const row = await findRow(scope, cleanPhone);
 
-    if (!row || !row.hashed_otp) {
-        return { valid: false, reason: "No active OTP request found for this phone number." };
-    }
+    // SF-5: two parallel verifies of the same valid code both matched before
+    // either one cleared the row, so both minted a session and the customer was
+    // created twice (+50 points each). Serialize per (tenant, phone).
+    return enqueueTask(`otp_verify_${scope}_${cleanPhone}`, async () => {
+        const row = await findRow(scope, cleanPhone);
 
-    const client = await createTenantClient(scope || undefined);
-    const clearCode = {
-        hashed_otp: "",
-        salt: "",
-        expires_at: "",
-        attempts: 0,
-    };
+        if (!row || !row.hashed_otp) {
+            return { valid: false, reason: "No active OTP request found for this phone number." };
+        }
 
-    const expiresAt = row.expires_at ? new Date(row.expires_at).getTime() : 0;
-    if (!expiresAt || Date.now() > expiresAt) {
-        await client.collection("otp_codes").update(row.id, clearCode);
-        return { valid: false, reason: "OTP has expired. Please request a new one." };
-    }
+        const client = await createTenantClient(scope || undefined);
+        const clearCode = {
+            hashed_otp: "",
+            salt: "",
+            expires_at: "",
+            attempts: 0,
+        };
 
-    // Atomic attempt accounting (AI-4): parallel verifies used to read the same
-    // `attempts` value and all pass the pre-check, allowing more than
-    // MAX_VERIFY_ATTEMPTS guesses. Increment first and reject from the
-    // post-increment value instead.
-    const bumped = await client
-        .collection("otp_codes")
-        .update<{ attempts?: number }>(row.id, { "attempts+": 1 });
-    const attempts = Number(bumped.attempts || 0);
-    if (attempts > MAX_VERIFY_ATTEMPTS) {
-        await client.collection("otp_codes").update(row.id, clearCode);
-        return { valid: false, reason: "Too many failed attempts. Please request a new OTP." };
-    }
+        const expiresAt = row.expires_at ? new Date(row.expires_at).getTime() : 0;
+        if (!expiresAt || Date.now() > expiresAt) {
+            await client.collection("otp_codes").update(row.id, clearCode);
+            return { valid: false, reason: "OTP has expired. Please request a new one." };
+        }
 
-    const computed = hashOtp(inputOtp.trim(), row.salt || "", cleanPhone);
-    const expected = row.hashed_otp;
-    const matches = computed.length === expected.length
-        && crypto.timingSafeEqual(Buffer.from(computed), Buffer.from(expected));
+        // Atomic attempt accounting (AI-4): parallel verifies used to read the same
+        // `attempts` value and all pass the pre-check, allowing more than
+        // MAX_VERIFY_ATTEMPTS guesses. Increment first and reject from the
+        // post-increment value instead.
+        const bumped = await client
+            .collection("otp_codes")
+            .update<{ attempts?: number }>(row.id, { "attempts+": 1 });
+        const attempts = Number(bumped.attempts || 0);
+        if (attempts > MAX_VERIFY_ATTEMPTS) {
+            await client.collection("otp_codes").update(row.id, clearCode);
+            return { valid: false, reason: "Too many failed attempts. Please request a new OTP." };
+        }
 
-    if (matches) {
-        await client.collection("otp_codes").update(row.id, clearCode);
-        return { valid: true };
-    }
+        const computed = hashOtp(inputOtp.trim(), row.salt || "", cleanPhone);
+        const expected = row.hashed_otp;
+        const matches = computed.length === expected.length
+            && crypto.timingSafeEqual(Buffer.from(computed), Buffer.from(expected));
 
-    return {
-        valid: false,
-        reason: `Incorrect OTP. ${Math.max(0, MAX_VERIFY_ATTEMPTS - attempts)} attempts remaining.`,
-    };
+        if (matches) {
+            await client.collection("otp_codes").update(row.id, clearCode);
+            return { valid: true };
+        }
+
+        return {
+            valid: false,
+            reason: `Incorrect OTP. ${Math.max(0, MAX_VERIFY_ATTEMPTS - attempts)} attempts remaining.`,
+        };
+    });
 }

@@ -387,7 +387,7 @@ test('buildTrend: monthly previous overlay renders on the current axis (AN-06)',
 });
 
 // ---- aggregateCustomerSplit (AN-05): customers, not transactions ----
-test('aggregateCustomerSplit: repeat buyer counts once, revenue is first-seen (AN-05)', () => {
+test('aggregateCustomerSplit: repeat buyer counts once, every transaction revenue accrues (FIN-8)', () => {
     const txs = [
         tx({ id: 'a', day: '2026-03-01', customerKey: 'c1', revenue: 1000 }),
         tx({ id: 'b', day: '2026-03-02', customerKey: 'c1', revenue: 500 }),
@@ -397,7 +397,9 @@ test('aggregateCustomerSplit: repeat buyer counts once, revenue is first-seen (A
     assert.equal(split.newCustomers, 1, 'c2 only — repeat txs of c1 are not new counts');
     assert.equal(split.returningCustomers, 1, 'c1 counted once, not once per transaction');
     assert.equal(split.newRevenue, 800);
-    assert.equal(split.returningRevenue, 1000, 'first-seen transaction revenue only');
+    // FIN-8: the CUSTOMER is deduped; the revenue is not. Skipping repeat
+    // transactions dropped every 2nd+ order from the split.
+    assert.equal(split.returningRevenue, 1500, '1000 + 500 from the repeat buyer');
     assert.equal(split.repeatRatePct, 50, '1 of 2 distinct customers returning');
 });
 
@@ -412,7 +414,7 @@ test('aggregateCustomerSplit: unknown repeat buyer is new exactly once; empty ke
     const split = aggregateCustomerSplit(txs, new Set());
     assert.equal(split.newCustomers, 2, 'x and y each counted once');
     assert.equal(split.returningCustomers, 0);
-    assert.equal(split.newRevenue, 600, 'first-seen revenue of x (400) + y (200)');
+    assert.equal(split.newRevenue, 1300, 'all of x (400+600) and y (200+100); an empty key is skipped');
     assert.equal(split.returningRevenue, 0);
     assert.equal(split.repeatRatePct, 0);
 });

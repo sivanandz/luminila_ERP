@@ -14,6 +14,7 @@
  */
 
 import { pb, accountScopeEmail, sanitizeFilter } from './pocketbase';
+import { pbBound } from './analytics-v2/range';
 import { whatsappManager } from './whatsapp';
 import {
     normalizeE164,
@@ -242,7 +243,7 @@ export async function sentTodayCount(): Promise<number> {
     startOfDay.setHours(0, 0, 0, 0);
     try {
         const records = await pb.collection('broadcast_messages').getList(1, 1, {
-            filter: withTenantFilter(`status="sent" && sent_at>="${startOfDay.toISOString()}"`),
+            filter: withTenantFilter(`status="sent" && sent_at>="${pbBound(startOfDay.toISOString())}"`),
         });
         return records.totalItems;
     } catch (err) {
@@ -489,7 +490,7 @@ export async function processBroadcastQueue(): Promise<{
         // 'sending' with a live claim. Requeue any untouched for 5 minutes and
         // release their leases so a later drain retries them exactly once.
         try {
-            const staleCutoff = new Date(Date.now() - 5 * 60_000).toISOString();
+            const staleCutoff = pbBound(new Date(Date.now() - 5 * 60_000).toISOString());
             const stale = await pb.collection('broadcast_messages').getList(1, 50, {
                 filter: withTenantFilter(`status="sending" && updated<="${staleCutoff}"`),
             });
@@ -504,7 +505,7 @@ export async function processBroadcastQueue(): Promise<{
         let due;
         try {
             due = await pb.collection('broadcast_messages').getList(1, Math.min(quotaRemaining, 20), {
-                filter: withTenantFilter('status="queued" && scheduled_at<="' + new Date().toISOString() + '"'),
+                filter: withTenantFilter('status="queued" && scheduled_at<="' + pbBound(new Date().toISOString()) + '"'),
                 sort: 'scheduled_at',
             });
         } catch (err) {

@@ -303,7 +303,7 @@ export default function CreateOrderPage() {
         setLoading(false);
 
         if (result.success) {
-            toast.success(`${orderType === 'estimate' ? 'Estimate' : 'Order'} created successfully`);
+            toast.success(`${orderType === 'estimate' ? 'Estimate' : orderType === 'proforma' ? 'Proforma Invoice' : 'Order'} created successfully`);
             router.push('/orders');
         }
     };
@@ -311,8 +311,8 @@ export default function CreateOrderPage() {
     return (
         <div className="flex flex-col h-full overflow-hidden bg-bg-navy">
             <Header
-                title={orderType === 'estimate' ? 'New Estimate' : 'New Sales Order'}
-                subtitle="Create a quotation or sales order"
+                title={orderType === 'estimate' ? 'New Estimate' : orderType === 'proforma' ? 'New Proforma Invoice' : 'New Sales Order'}
+                subtitle="Create a quotation, proforma invoice, or sales order"
                 action={
                     <div className="flex items-center gap-3">
                         <Button
@@ -347,25 +347,35 @@ export default function CreateOrderPage() {
                         {/* Order Type Toggle */}
                         <div className="bg-surface-navy p-6 rounded-xl border border-surface-hover">
                             <h3 className="text-white font-bold mb-4">Order Type</h3>
-                            <div className="grid grid-cols-2 gap-2 bg-bg-navy p-1 rounded-lg">
+                            <div className="grid grid-cols-3 gap-2 bg-bg-navy p-1 rounded-lg">
                                 <button
                                     onClick={() => setOrderType('estimate')}
-                                    className={`py-2 px-4 rounded-md text-sm font-bold transition-all flex items-center justify-center gap-2 ${orderType === 'estimate'
+                                    className={`py-2 px-3 rounded-md text-xs font-bold transition-all flex items-center justify-center gap-1.5 ${orderType === 'estimate'
                                         ? 'bg-orange-500 text-white shadow-lg'
                                         : 'text-moonstone hover:text-white'
                                         }`}
                                 >
-                                    <FileText size={16} />
+                                    <FileText size={15} />
                                     Estimate
                                 </button>
                                 <button
+                                    onClick={() => setOrderType('proforma')}
+                                    className={`py-2 px-3 rounded-md text-xs font-bold transition-all flex items-center justify-center gap-1.5 ${orderType === 'proforma'
+                                        ? 'bg-purple-600 text-white shadow-lg'
+                                        : 'text-moonstone hover:text-white'
+                                        }`}
+                                >
+                                    <FileText size={15} />
+                                    Proforma
+                                </button>
+                                <button
                                     onClick={() => setOrderType('sales_order')}
-                                    className={`py-2 px-4 rounded-md text-sm font-bold transition-all flex items-center justify-center gap-2 ${orderType === 'sales_order'
+                                    className={`py-2 px-3 rounded-md text-xs font-bold transition-all flex items-center justify-center gap-1.5 ${orderType === 'sales_order'
                                         ? 'bg-blue-600 text-white shadow-lg'
                                         : 'text-moonstone hover:text-white'
                                         }`}
                                 >
-                                    <CheckCircle size={16} />
+                                    <CheckCircle size={15} />
                                     Sales Order
                                 </button>
                             </div>

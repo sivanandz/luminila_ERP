@@ -26,6 +26,7 @@ export interface InventoryLocation {
     is_active: boolean;
     is_default: boolean;        // Default source for initial inventory inward
     allow_pos_sales: boolean;   // Can POS cashiers sell directly from this location?
+    parent_location_id?: string; // Optional parent godown/facility for nested hierarchy
     color?: string;             // UI badge styling accent
     account_email?: string;
     created?: string;
@@ -263,6 +264,7 @@ export async function saveInventoryLocation(loc: Partial<InventoryLocation>): Pr
         is_active: loc.is_active ?? true,
         is_default: loc.is_default ?? false,
         allow_pos_sales: loc.allow_pos_sales ?? (loc.type === "pos_store"),
+        parent_location_id: loc.parent_location_id || "",
         color: loc.color || (loc.type === "pos_store" ? "emerald" : "blue"),
         account_email: userEmail,
         updated: new Date().toISOString(),
@@ -303,6 +305,32 @@ export async function saveInventoryLocation(loc: Partial<InventoryLocation>): Pr
 
 export type LocationStockMap = Record<string, Record<string, number>>; // { [variantOrProductId]: { [locationId]: quantity } }
 
+interface LocationStockRecord {
+    id: string;
+    account_email?: string;
+    location: string;
+    variant: string;
+    product?: string;
+    quantity: number;
+    reserved_quantity?: number;
+    min_threshold?: number;
+}
+
+export interface LocationSplitInput {
+    location_id: string;
+    quantity: number;
+}
+
+export interface GodownSummaryRow {
+    location: InventoryLocation;
+    depth: number;
+    parentName?: string;
+    skuCount: number;
+    totalUnits: number;
+    lowStockCount: number;
+    stockValue: number;
+}
+
 function getLocalStockMap(): LocationStockMap {
     if (typeof window !== "undefined") {
         const raw = localStorage.getItem(getProductLocStockKey());
@@ -321,18 +349,112 @@ function saveLocalStockMap(map: LocationStockMap) {
     }
 }
 
+async function fetchLocationStocksForItem(itemId: string, userEmail: string): Promise<LocationStockRecord[] | null> {
+    try {
+        const rows = await pb.collection("location_stocks").getFullList<LocationStockRecord>({
+            filter: `variant = "${sanitizeFilter(itemId)}" && account_email = "${sanitizeFilter(userEmail)}"`,
+        });
+        return rows.filter((r) => !r.account_email || r.account_email.toLowerCase() === userEmail);
+    } catch (err) {
+        if (isMissingCollection(err)) return null;
+        throw err;
+    }
+}
+
+async function upsertLocationStockPB(params: {
+    userEmail: string;
+    locationId: string;
+    variantId: string;
+    productId?: string;
+    quantity: number;
+    existingRow?: LocationStockRecord;
+}): Promise<void> {
+    const { userEmail, locationId, variantId, productId, quantity, existingRow } = params;
+    if (existingRow) {
+        if (existingRow.account_email && existingRow.account_email.toLowerCase() !== userEmail) {
+            throw new Error("Location stock row does not belong to this store.");
+        }
+        await pb.collection("location_stocks").update(existingRow.id, { quantity });
+    } else {
+        await pb.collection("location_stocks").create({
+            account_email: userEmail,
+            location: locationId,
+            variant: variantId,
+            product: productId || "",
+            quantity,
+            reserved_quantity: 0,
+            min_threshold: 0,
+        });
+    }
+}
+
+/**
+ * Pure validation for GRN / inward split across multiple godowns.
+ */
+export function validateLocationSplits(
+    totalQty: number,
+    splits: LocationSplitInput[]
+): { valid: boolean; error?: string; normalized: LocationSplitInput[] } {
+    const expected = Number(totalQty);
+    if (!Number.isFinite(expected) || expected <= 0) {
+        return { valid: false, error: "Total quantity must be positive", normalized: [] };
+    }
+    const merged = new Map<string, number>();
+    for (const s of splits || []) {
+        const locId = String(s.location_id || "").trim();
+        const qty = Number(s.quantity);
+        if (!locId) return { valid: false, error: "Each split must specify a godown", normalized: [] };
+        if (!Number.isFinite(qty) || qty < 0) {
+            return { valid: false, error: "Split quantities cannot be negative", normalized: [] };
+        }
+        if (qty === 0) continue;
+        merged.set(locId, (merged.get(locId) || 0) + qty);
+    }
+    const normalized = Array.from(merged.entries()).map(([location_id, quantity]) => ({ location_id, quantity }));
+    const sum = normalized.reduce((acc, s) => acc + s.quantity, 0);
+    if (Math.abs(sum - expected) > 1e-6) {
+        return {
+            valid: false,
+            error: `Split total (${sum}) must equal received quantity (${expected})`,
+            normalized,
+        };
+    }
+    return { valid: true, normalized };
+}
+
 /**
  * Get breakdown of stock levels across all locations for a product or variant.
- * If no breakdown has been logged yet, falls back smoothly to attributing total globalStock
- * to the default Central Warehouse, ensuring existing inventory is 100% preserved.
+ * Reads PocketBase `location_stocks` first; if no breakdown has been logged yet,
+ * attributes total globalStock to the default location so existing inventory is preserved.
  */
 export async function getProductLocationStockBreakdown(
     itemId: string,
     globalStock: number = 0
 ): Promise<LocationStock[]> {
     const locations = await getInventoryLocations();
-    const stockMap = getLocalStockMap();
-    const itemStocks = stockMap[itemId] || {};
+    let userEmail = "";
+    try {
+        userEmail = tenantScope();
+    } catch {
+        userEmail = "";
+    }
+
+    let itemStocks: Record<string, number> = {};
+    if (userEmail) {
+        const pbRows = await fetchLocationStocksForItem(itemId, userEmail).catch(() => null);
+        if (pbRows && pbRows.length > 0) {
+            for (const row of pbRows) {
+                itemStocks[row.location] = Number(row.quantity || 0);
+            }
+            const cache = getLocalStockMap();
+            cache[itemId] = itemStocks;
+            saveLocalStockMap(cache);
+        } else {
+            itemStocks = getLocalStockMap()[itemId] || {};
+        }
+    } else {
+        itemStocks = getLocalStockMap()[itemId] || {};
+    }
 
     const hasAnyStockRecorded = Object.keys(itemStocks).length > 0;
 
@@ -341,7 +463,6 @@ export async function getProductLocationStockBreakdown(
         if (hasAnyStockRecorded) {
             qty = Number(itemStocks[loc.id] || 0);
         } else if (loc.is_default) {
-            // Default initial migration: assign existing global stock to default counter/location
             qty = globalStock;
         }
 
@@ -381,56 +502,90 @@ async function readGlobalStock(itemId: string): Promise<number> {
 }
 
 /**
- * Adjust stock at a specific location (e.g. after POS sale or manual count)
- *
- * When the item has no per-location balance yet, the existing global stock is
- * attributed to the default location before the delta is applied. Without that
- * seed the first outbound transfer starts from 0 and wipes the ledger (INV-10).
+ * Adjust stock at a specific location (e.g. after POS sale, GRN inward, or manual count).
+ * Persists authoritatively to PocketBase `location_stocks`, keeping tenant-scoped localStorage as cache.
  */
 export async function adjustLocationStock(
     itemId: string,
     locationId: string,
     delta: number,
     reason: string = "POS Sale",
-    globalStock?: number
+    globalStock?: number,
+    productId?: string
 ): Promise<{ newLocationStock: number; newTotalStock: number; shortfall: number }> {
+    const userEmail = tenantScope();
+    const pbRows = await fetchLocationStocksForItem(itemId, userEmail);
     const stockMap = getLocalStockMap();
-    if (!stockMap[itemId] || Object.keys(stockMap[itemId]).length === 0) {
+
+    // Hydrate current balances from PocketBase when collection is available
+    const rowByLoc = new Map<string, LocationStockRecord>();
+    const currentBalances: Record<string, number> = {};
+    if (pbRows !== null) {
+        for (const row of pbRows) {
+            rowByLoc.set(row.location, row);
+            currentBalances[row.location] = Number(row.quantity || 0);
+        }
+    } else {
+        Object.assign(currentBalances, stockMap[itemId] || {});
+    }
+
+    if (Object.keys(currentBalances).length === 0) {
         const locations = await getInventoryLocations();
         const defaultLoc = locations.find((l) => l.is_default) || locations[0];
         const seedTotal = globalStock !== undefined
             ? Math.max(0, Number(globalStock) || 0)
             : await readGlobalStock(itemId);
 
-        stockMap[itemId] = {};
         if (defaultLoc) {
-            stockMap[itemId][defaultLoc.id] = seedTotal;
+            currentBalances[defaultLoc.id] = seedTotal;
             if (delta < 0 && locationId !== defaultLoc.id) {
-                // The whole balance sits on the default location; move the outgoing
-                // quantity across (up to what is tracked) so the deduction lands on
-                // real units instead of clamping the target counter to zero.
                 const moved = Math.min(seedTotal, -delta);
-                stockMap[itemId][defaultLoc.id] = seedTotal - moved;
-                stockMap[itemId][locationId] = moved;
+                currentBalances[defaultLoc.id] = seedTotal - moved;
+                currentBalances[locationId] = moved;
+            }
+            if (pbRows !== null) {
+                for (const [locId, qty] of Object.entries(currentBalances)) {
+                    await upsertLocationStockPB({
+                        userEmail,
+                        locationId: locId,
+                        variantId: itemId,
+                        productId,
+                        quantity: qty,
+                        existingRow: rowByLoc.get(locId),
+                    });
+                }
+                const refreshed = await fetchLocationStocksForItem(itemId, userEmail);
+                rowByLoc.clear();
+                for (const r of refreshed || []) rowByLoc.set(r.location, r);
             }
         }
     }
 
-    const currentLocQty = Number(stockMap[itemId][locationId] || 0);
+    const currentLocQty = Number(currentBalances[locationId] || 0);
     const requestedQty = currentLocQty + delta;
     const updatedLocQty = Math.max(0, requestedQty);
-    // A deduction larger than the balance is only partially applied; report
-    // the missing units instead of silently clamping them away (BNK-10).
     const shortfall = requestedQty < 0 ? Math.abs(requestedQty) : 0;
-    stockMap[itemId][locationId] = updatedLocQty;
+    currentBalances[locationId] = updatedLocQty;
+
+    if (pbRows !== null) {
+        await upsertLocationStockPB({
+            userEmail,
+            locationId,
+            variantId: itemId,
+            productId,
+            quantity: updatedLocQty,
+            existingRow: rowByLoc.get(locationId),
+        });
+    }
+
+    stockMap[itemId] = currentBalances;
     saveLocalStockMap(stockMap);
 
-    // Compute new total across all locations
-    const newTotalStock = Object.values(stockMap[itemId]).reduce((sum, q) => sum + Number(q || 0), 0);
+    const newTotalStock = Object.values(currentBalances).reduce((sum, q) => sum + Number(q || 0), 0);
 
-    // Audit log to activity_logs if possible
     try {
         await pb.collection("activity_logs").create({
+            account_email: userEmail,
             action: delta < 0 ? "STOCK_DEDUCT_LOCATION" : "STOCK_ADD_LOCATION",
             entity_type: "inventory_location_stock",
             entity_id: itemId,
@@ -444,6 +599,191 @@ export async function adjustLocationStock(
         newTotalStock,
         shortfall,
     };
+}
+
+/**
+ * Allocate received stock across one or more godowns with rollback on partial failure.
+ */
+export async function allocateStockToLocations(params: {
+    variantId: string;
+    productId?: string;
+    splits?: LocationSplitInput[];
+    fallbackLocationId?: string;
+    totalQty: number;
+    reason: string;
+    globalStockBefore?: number;
+}): Promise<LocationSplitInput[]> {
+    const locations = await getInventoryLocations();
+    const defaultLoc = locations.find((l) => l.is_default) || locations[0];
+    let targetSplits: LocationSplitInput[];
+
+    if (params.splits && params.splits.length > 0) {
+        const check = validateLocationSplits(params.totalQty, params.splits);
+        if (!check.valid) throw new Error(check.error || "Invalid godown split");
+        targetSplits = check.normalized;
+    } else {
+        const locId = params.fallbackLocationId || defaultLoc?.id;
+        if (!locId) return [];
+        targetSplits = [{ location_id: locId, quantity: params.totalQty }];
+    }
+
+    const applied: LocationSplitInput[] = [];
+    try {
+        for (const split of targetSplits) {
+            await adjustLocationStock(
+                params.variantId,
+                split.location_id,
+                split.quantity,
+                params.reason,
+                params.globalStockBefore,
+                params.productId
+            );
+            applied.push(split);
+        }
+    } catch (err) {
+        for (const done of applied.reverse()) {
+            await adjustLocationStock(
+                params.variantId,
+                done.location_id,
+                -done.quantity,
+                `${params.reason} (Rollback)`,
+                undefined,
+                params.productId
+            ).catch(() => {});
+        }
+        throw err;
+    }
+    return targetSplits;
+}
+
+/**
+ * Pure hierarchy + rollup helper for Godown Stock Summary.
+ */
+export function buildGodownHierarchySummary(
+    locations: InventoryLocation[],
+    stockRows: Array<{ location: string; variant: string; quantity: number }>,
+    variantCostMap: Map<string, { cost: number; lowThreshold: number }>
+): GodownSummaryRow[] {
+    const byId = new Map(locations.map((l) => [l.id, l]));
+    const depthOf = (loc: InventoryLocation, seen = new Set<string>()): number => {
+        if (!loc.parent_location_id || seen.has(loc.id)) return 0;
+        const parent = byId.get(loc.parent_location_id);
+        if (!parent) return 0;
+        seen.add(loc.id);
+        return 1 + depthOf(parent, seen);
+    };
+
+    const childrenByParent = new Map<string, InventoryLocation[]>();
+    const roots: InventoryLocation[] = [];
+    for (const loc of locations) {
+        if (loc.parent_location_id && byId.has(loc.parent_location_id)) {
+            const list = childrenByParent.get(loc.parent_location_id) || [];
+            list.push(loc);
+            childrenByParent.set(loc.parent_location_id, list);
+        } else {
+            roots.push(loc);
+        }
+    }
+
+    const ordered: InventoryLocation[] = [];
+    const visit = (loc: InventoryLocation) => {
+        ordered.push(loc);
+        const kids = (childrenByParent.get(loc.id) || []).sort((a, b) => a.name.localeCompare(b.name));
+        for (const kid of kids) visit(kid);
+    };
+    roots.sort((a, b) => a.name.localeCompare(b.name)).forEach(visit);
+
+    const rowsByLoc = new Map<string, Array<{ variant: string; quantity: number }>>();
+    for (const row of stockRows) {
+        const list = rowsByLoc.get(row.location) || [];
+        list.push(row);
+        rowsByLoc.set(row.location, list);
+    }
+
+    return ordered.map((loc) => {
+        const rows = rowsByLoc.get(loc.id) || [];
+        const skus = new Set<string>();
+        let totalUnits = 0;
+        let lowStockCount = 0;
+        let stockValue = 0;
+        for (const r of rows) {
+            const qty = Math.max(0, Number(r.quantity) || 0);
+            if (qty > 0) skus.add(r.variant);
+            totalUnits += qty;
+            const meta = variantCostMap.get(r.variant);
+            const cost = meta?.cost || 0;
+            const thresh = meta?.lowThreshold || 5;
+            stockValue += qty * cost;
+            if (qty > 0 && qty <= thresh) lowStockCount += 1;
+        }
+        return {
+            location: loc,
+            depth: depthOf(loc),
+            parentName: loc.parent_location_id ? byId.get(loc.parent_location_id)?.name : undefined,
+            skuCount: skus.size,
+            totalUnits,
+            lowStockCount,
+            stockValue: Math.round(stockValue * 100) / 100,
+        };
+    });
+}
+
+/**
+ * Aggregate per-godown SKU count, total units, low-stock count, and cost valuation.
+ */
+export async function getGodownStockSummary(): Promise<GodownSummaryRow[]> {
+    ensureAuth();
+    const userEmail = tenantScope();
+    const locations = await getInventoryLocations();
+
+    let pbStockRows: LocationStockRecord[] = [];
+    try {
+        const rows = await pb.collection("location_stocks").getFullList<LocationStockRecord>({
+            filter: `account_email = "${sanitizeFilter(userEmail)}"`,
+        });
+        pbStockRows = rows.filter((r) => !r.account_email || r.account_email.toLowerCase() === userEmail);
+    } catch (err) {
+        if (!isMissingCollection(err)) throw err;
+    }
+
+    const variants = await pb.collection("product_variants").getFullList<{
+        id: string;
+        stock_level?: number;
+        low_stock_threshold?: number;
+        account_email?: string;
+        expand?: { product?: { is_active?: boolean; cost_price?: number; base_price?: number } };
+    }>({
+        filter: `product.is_active = true && account_email = "${sanitizeFilter(userEmail)}"`,
+        expand: "product",
+    }).catch(() => []);
+
+    const variantCostMap = new Map<string, { cost: number; lowThreshold: number }>();
+    const defaultLoc = locations.find((l) => l.is_default) || locations[0];
+    const variantsWithLocationRows = new Set(pbStockRows.map((r) => r.variant));
+
+    const effectiveRows: Array<{ location: string; variant: string; quantity: number }> = pbStockRows.map((r) => ({
+        location: r.location,
+        variant: r.variant,
+        quantity: Number(r.quantity || 0),
+    }));
+
+    for (const v of variants) {
+        if (v.account_email && v.account_email.toLowerCase() !== userEmail) continue;
+        if (!v.expand?.product || v.expand.product.is_active === false) continue;
+        const cost = Number(v.expand.product.cost_price ?? 0) || 0;
+        const lowThreshold = Number(v.low_stock_threshold ?? 5) || 5;
+        variantCostMap.set(v.id, { cost, lowThreshold });
+
+        if (!variantsWithLocationRows.has(v.id) && defaultLoc && Number(v.stock_level || 0) > 0) {
+            effectiveRows.push({
+                location: defaultLoc.id,
+                variant: v.id,
+                quantity: Number(v.stock_level || 0),
+            });
+        }
+    }
+
+    return buildGodownHierarchySummary(locations, effectiveRows, variantCostMap);
 }
 
 // ============================================
@@ -554,7 +894,13 @@ export async function createStockTransfer(params: {
     //    transfer record (BNK-4/BNK-12).
     let pbPersisted = false;
     try {
-        const record = await pb.collection("inventory_transfers").create(transfer);
+        // INV-2: PocketBase generates the id and the timestamps. The client id
+        // `trf_…` failed its id pattern, so every transfer was rejected.
+        const persistable: Record<string, unknown> = { ...transfer };
+        delete persistable.id;
+        delete persistable.created;
+        delete persistable.updated;
+        const record = await pb.collection("inventory_transfers").create(persistable);
         if (record && record.id) {
             transfer.id = record.id;
         }

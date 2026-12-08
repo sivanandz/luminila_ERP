@@ -68,6 +68,7 @@ import { isSingleAccountMode, SINGLE_ACCOUNT_STORE_NAME } from "@/lib/deployment
 import { getPocketBaseUrl, getTenantStorageKey } from "@/lib/pocketbase";
 import { collectDatabaseSnapshot } from "@/lib/database-snapshot";
 import { usePermissions } from "@/hooks/usePermissions";
+import { PriceListsSettings } from "@/components/settings/PriceListsSettings";
 import { getDetailedSessionStatus, getBusinessProfile, editBusinessProfile, getTenantWhatsAppSessionId, type DetailedSessionStatus, type BusinessProfile } from "@/lib/whatsapp";
 
 interface SettingSection {
@@ -79,6 +80,7 @@ interface SettingSection {
 const sections: SettingSection[] = [
     { id: "store", title: "Store Settings", icon: <Store size={20} /> },
     { id: "channels", title: "Sales Channels & Pricing", icon: <Globe size={20} /> },
+    { id: "price_lists", title: "Price Lists", icon: <Tags size={20} /> },
     { id: "sku_taxonomies", title: "SKU Architecture", icon: <Barcode size={20} /> },
     { id: "invoice", title: "Invoice & GST", icon: <FileText size={20} /> },
     { id: "ewaybill", title: "E-way Bill", icon: <Truck size={20} /> },
@@ -98,6 +100,7 @@ const sections: SettingSection[] = [
  */
 const SELF_SAVING_TABS = new Set([
     "channels",
+    "price_lists",
     "sku_taxonomies",
     "ewaybill",
     "categories",
@@ -1099,6 +1102,17 @@ export default function SettingsPage() {
                                                     onChange={(e) => setSettings({ ...settings, branch: e.target.value })}
                                                 />
                                             </div>
+                                            <div className="space-y-2 md:col-span-2">
+                                                <Label className="text-xs font-bold text-muted-foreground uppercase">
+                                                    Merchant UPI ID / VPA (Printed as QR on Invoices)
+                                                </Label>
+                                                <Input
+                                                    type="text"
+                                                    placeholder="storename@okaxis or 9876543210@upi"
+                                                    value={settings.upiId || ""}
+                                                    onChange={(e) => setSettings({ ...settings, upiId: e.target.value })}
+                                                />
+                                            </div>
                                         </div>
                                     </div>
 
@@ -1838,6 +1852,12 @@ export default function SettingsPage() {
                             {activeSection === "channels" && (
                                 <div className="animate-fade-in">
                                     <SalesChannelsSettings />
+                                </div>
+                            )}
+
+                            {activeSection === "price_lists" && (
+                                <div className="animate-fade-in">
+                                    <PriceListsSettings />
                                 </div>
                             )}
 

@@ -56,6 +56,9 @@ import { InventoryBulkActionBar } from "@/components/inventory/InventoryBulkActi
 import { ProductStockLedgerModal } from "@/components/inventory/ProductStockLedgerModal";
 import { TrayCycleCountModal } from "@/components/inventory/TrayCycleCountModal";
 import { SmartReplenishmentModal } from "@/components/inventory/SmartReplenishmentModal";
+import { StockQueryDialog } from "@/components/inventory/StockQueryDialog";
+import { BatchSerialManagerModal } from "@/components/inventory/BatchSerialManagerModal";
+import { PhysicalStockVoucherModal } from "@/components/inventory/PhysicalStockVoucherModal";
 import { BundleComposerSection } from "@/components/inventory/BundleComposerSection";
 import type { BundleComponent } from "@/lib/bundles";
 import { History, ShoppingBag } from "lucide-react";
@@ -166,6 +169,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Archive, MoreVertical, RotateCcw, ShieldCheck } from "lucide-react";
 import { pb, accountScopeEmail } from "@/lib/pocketbase";
+import { downloadInventoryTemplate } from "@/lib/excel-import";
 import { usePermissions } from "@/hooks/usePermissions";
 
 // UI Product interface (flat structure)
@@ -286,6 +290,9 @@ function InventoryContent() {
     const [showLedgerModal, setShowLedgerModal] = useState(false);
     const [selectedLedgerProduct, setSelectedLedgerProduct] = useState<Product | null>(null);
     const [showCycleCountModal, setShowCycleCountModal] = useState(false);
+    const [showStockQueryModal, setShowStockQueryModal] = useState(false);
+    const [showBatchSerialModal, setShowBatchSerialModal] = useState(false);
+    const [showPhysicalStockModal, setShowPhysicalStockModal] = useState(false);
     const [showReplenishmentModal, setShowReplenishmentModal] = useState(false);
 
     // Editable tray locations (Settings → Tray Locations). Falls back to the
@@ -801,13 +808,13 @@ function InventoryContent() {
                     for (const ev of editingVariants) {
                         const stockDelta = ev.stock_level - ev.original_stock;
                         const priceChanged = ev.price_adjustment !== ev.original_price_adjustment;
-                        if (stockDelta !== 0 || priceChanged) {
-                            await updateVariant(ev.id, {
-                                ...(stockDelta !== 0 ? { stock_level: ev.stock_level } : {}),
-                                ...(priceChanged ? { price_adjustment: ev.price_adjustment } : {}),
-                            });
+                        if (priceChanged) {
+                            await updateVariant(ev.id, { price_adjustment: ev.price_adjustment });
                         }
                         if (stockDelta !== 0) {
+                            // INV-6: the atomic +/- keeps a sale made while the
+                            // dialog was open; the absolute level overwrote it.
+                            await updateStock(ev.id, stockDelta);
                             await recordManualIntakeMovement({
                                 variantId: ev.id,
                                 quantity: stockDelta,
@@ -1187,6 +1194,30 @@ function InventoryContent() {
                     <div className="flex items-center gap-2">
                         <Button
                             variant="outline"
+                            onClick={() => setShowStockQueryModal(true)}
+                            className="hidden lg:inline-flex items-center gap-1.5 text-xs font-semibold border-surface-hover/70 bg-surface-navy/70 text-moonstone hover:text-white hover:bg-surface-hover/40"
+                            title="360° Stock Query (Godowns, Batches, Last Rate)"
+                        >
+                            Stock Query
+                        </Button>
+                        <Button
+                            variant="outline"
+                            onClick={() => setShowBatchSerialModal(true)}
+                            className="hidden lg:inline-flex items-center gap-1.5 text-xs font-semibold border-surface-hover/70 bg-surface-navy/70 text-moonstone hover:text-white hover:bg-surface-hover/40"
+                            title="Manage Lot / Plating Batches & Serial / HUID numbers"
+                        >
+                            Batches / Serials
+                        </Button>
+                        <Button
+                            variant="outline"
+                            onClick={() => setShowPhysicalStockModal(true)}
+                            className="hidden lg:inline-flex items-center gap-1.5 text-xs font-semibold border-surface-hover/70 bg-surface-navy/70 text-moonstone hover:text-white hover:bg-surface-hover/40"
+                            title="Bulk Physical Stock Voucher"
+                        >
+                            Physical Stock
+                        </Button>
+                        <Button
+                            variant="outline"
                             onClick={() => setShowCycleCountModal(true)}
                             className="hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold border-surface-hover/70 bg-surface-navy/70 text-moonstone hover:text-white hover:bg-surface-hover/40"
                             title="Barcode cycle count & tray reconciliation station"
@@ -1328,7 +1359,9 @@ function InventoryContent() {
                                 <DropdownMenuTrigger className="flex h-10 items-center gap-2 rounded-lg border border-surface-hover/70 bg-surface-navy/70 px-3 text-xs font-medium text-moonstone transition-colors hover:bg-surface-hover/40 hover:text-white">
                                     <MapPin size={15} />
                                     <span className="max-w-[140px] truncate">
-                                        {selectedLocation === "All" ? "All locations" : selectedLocation}
+                                        {selectedLocation === "All"
+                                            ? "All locations"
+                                            : locationsList.find((location) => location.code === selectedLocation)?.name ?? selectedLocation}
                                     </span>
                                     <ChevronDown size={14} />
                                 </DropdownMenuTrigger>
@@ -1339,7 +1372,7 @@ function InventoryContent() {
                                     <DropdownMenuSeparator />
                                     {locationsList.length > 0
                                         ? locationsList.map((location) => (
-                                              <DropdownMenuItem key={location.id} onClick={() => setSelectedLocation(location.name)}>
+                                              <DropdownMenuItem key={location.id} onClick={() => setSelectedLocation(location.code)}>
                                                   [{location.code}] {location.name}
                                               </DropdownMenuItem>
                                           ))
@@ -1461,7 +1494,7 @@ function InventoryContent() {
                                         <ClipboardPaste size={14} />
                                         Paste a product list
                                     </DropdownMenuItem>
-                                    <DropdownMenuItem onClick={() => window.location.assign(`/api/inventory/template?tenant=${encodeURIComponent(accountScopeEmail())}`)}>
+                                    <DropdownMenuItem onClick={() => downloadInventoryTemplate().catch((err) => toast.error(err instanceof Error ? err.message : "Template download failed"))}>
                                         <FileSpreadsheet size={14} />
                                         Download Excel template
                                     </DropdownMenuItem>
@@ -2732,6 +2765,22 @@ function InventoryContent() {
             <SmartReplenishmentModal
                 open={showReplenishmentModal}
                 onOpenChange={setShowReplenishmentModal}
+            />
+
+            <StockQueryDialog
+                open={showStockQueryModal}
+                onOpenChange={setShowStockQueryModal}
+            />
+
+            <BatchSerialManagerModal
+                open={showBatchSerialModal}
+                onOpenChange={setShowBatchSerialModal}
+            />
+
+            <PhysicalStockVoucherModal
+                open={showPhysicalStockModal}
+                onOpenChange={setShowPhysicalStockModal}
+                onPosted={fetchProducts}
             />
 
             {/* Delete Product Confirmation */}

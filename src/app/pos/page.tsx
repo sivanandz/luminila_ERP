@@ -8,7 +8,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { Header } from "@/components/layout";
 import { Receipt } from "@/components/pos/Receipt";
 import { PhonePePayment } from "@/components/pos/PhonePePayment";
-import { formatPrice, generateId, pluralize } from "@/lib/utils";
+import { escapeHtml, formatPrice, generateId, pluralize } from "@/lib/utils";
 import {
     Camera,
     Plus,
@@ -95,6 +95,8 @@ import {
     type LoyaltyAccount,
 } from "@/lib/loyalty";
 import { createPOSSale } from "@/lib/pos-sales";
+import { getPriceLists, resolveCustomerUnitPrice, type PriceList } from "@/lib/uom-pricing";
+import { StockQueryDialog } from "@/components/inventory/StockQueryDialog";
 import { includedTaxPaise } from "@/lib/invoice-math";
 import { getStoreSettings } from "@/lib/settings";
 import { getGSTRateForHSN } from "@/lib/gst";
@@ -145,6 +147,8 @@ interface CartItem {
     priceAdjustment?: number;
     channelPrices?: Record<string, number>;
     isPriceOverridden?: boolean;
+    actualQuantity?: number;
+    unitFactor?: number;
     quantity: number;
     stock?: number;
     remarks?: string;
@@ -286,6 +290,19 @@ export default function POSPage() {
 
     // Customer Selection & Wholesale Tiers State (BillWiz & InvenTree)
     const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
+    const [priceLists, setPriceLists] = useState<PriceList[]>([]);
+    const [showStockQuery, setShowStockQuery] = useState(false);
+
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if (e.altKey && e.key.toLowerCase() === "q") {
+                e.preventDefault();
+                setShowStockQuery((prev) => !prev);
+            }
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, []);
     const [showCustomerModal, setShowCustomerModal] = useState(false);
     const [customerSearchQuery, setCustomerSearchQuery] = useState("");
     const [customerList, setCustomerList] = useState<Customer[]>([]);
@@ -476,6 +493,7 @@ export default function POSPage() {
     const [selectedPosLocationId, setSelectedPosLocationId] = useState<string>("");
 
     useEffect(() => {
+        getPriceLists().then(setPriceLists).catch(() => {});
         getPOSLocations().then((locs) => {
             setPosLocations(locs);
             if (typeof window !== "undefined") {
@@ -672,7 +690,7 @@ export default function POSPage() {
         const html = `
             <div style="font-family: monospace; font-size: 12px; width: 100%;">
                 <div style="text-align:center; border-bottom:1px dashed #000; padding-bottom:6px; margin-bottom:6px;">
-                    <strong>${storeSettingsData?.store_name || "LUMINILA"}</strong><br/>
+                    <strong>${escapeHtml(storeSettingsData?.store_name || "LUMINILA")}</strong><br/>
                     <span>Z-REPORT / SHIFT CLOSE</span>
                 </div>
                 <div>Shift ID: ${shift.id.slice(0, 8)}</div>
@@ -690,7 +708,7 @@ export default function POSPage() {
                 <div style="display:flex;justify-content:space-between;font-weight:bold;"><span>Expected Drawer:</span><span>${formatPrice(expected)}</span></div>
                 ${shift.closing_balance !== undefined ? `<div style="display:flex;justify-content:space-between;"><span>Counted Close:</span><span>${formatPrice(shift.closing_balance)}</span></div>` : ""}
                 ${shift.variance !== undefined ? `<div style="display:flex;justify-content:space-between;"><span>Variance:</span><span>${formatPrice(shift.variance)}</span></div>` : ""}
-                ${shift.variance_notes ? `<div style="margin-top:6px;">Notes: ${shift.variance_notes}</div>` : ""}
+                ${shift.variance_notes ? `<div style="margin-top:6px;">Notes: ${escapeHtml(shift.variance_notes)}</div>` : ""}
             </div>
         `;
         MobilePrinter.printViaSystemSpooler(html);
@@ -1108,6 +1126,9 @@ export default function POSPage() {
         setRedemptionValue(0);
         setCouponInput("");
         setAppliedCoupon(null);
+        // POS-11: the idempotency key belongs to this cart. Leaving it meant the
+        // next sale reused it and POS de-duplicated the new sale away.
+        checkoutTxnIdRef.current = null;
     };
 
     // Remote "Add to POS Cart" from WhatsApp surfaces (spec §8.3)
@@ -1164,7 +1185,19 @@ export default function POSPage() {
             .then((settings) => {
                 if (!cancelled) {
                     setGstRegistered(settings.isGstRegistered !== false);
-                    setStoreSettingsData(settings as typeof storeSettingsData);
+                    // POS-7: settings.ts returns camelCase keys, while the receipts,
+                    // the Z-report and the inter-state check read snake_case — every
+                    // store field rendered blank and IGST was never applied.
+                    setStoreSettingsData({
+                        store_name: settings.storeName,
+                        store_address: settings.address,
+                        store_city: settings.city,
+                        store_state: settings.state,
+                        store_state_code: settings.stateCode,
+                        store_pincode: settings.pincode,
+                        store_phone: settings.phone || settings.whatsappPhone,
+                        store_gstin: settings.gstin,
+                    });
                 }
             })
             .catch(() => {});
@@ -1264,7 +1297,9 @@ export default function POSPage() {
         ? includedTaxPaise(
             cart.map((item) => ({
                 grossPaise: Math.round(item.price * item.quantity * 100),
-                gstRate: item.gst_exempt ? 0 : item.gst_rate ?? getGSTRateForHSN(item.hsn_code || ''),
+                // POS-8: `0 ?? fallback` kept an unset rate at 0 while the invoice
+                // charged the HSN default; 0 means "not configured" unless exempt.
+                gstRate: item.gst_exempt ? 0 : (item.gst_rate && item.gst_rate > 0 ? item.gst_rate : getGSTRateForHSN(item.hsn_code || '')),
             })),
             Math.round((discountAmount + loyaltyDiscount) * 100)
         ) / 100
@@ -1374,7 +1409,22 @@ export default function POSPage() {
         setShowCustomerModal(false);
 
         const tierDiscount = getTierDiscountPercent(cust.tier, cust.customer_type);
-        if (tierDiscount > 0) {
+        if (cust.price_level && priceLists.length > 0) {
+            setCart((prev) =>
+                prev.map((item) => {
+                    const res = resolveCustomerUnitPrice({
+                        fallbackPrice: item.basePrice ?? item.price,
+                        productId: item.productId,
+                        variantId: item.variantId,
+                        quantity: item.quantity,
+                        priceLevel: cust.price_level,
+                        priceLists,
+                    });
+                    return res.matched ? { ...item, price: res.unitPrice } : item;
+                })
+            );
+            toast.success(`Applied ${cust.price_level} price list for ${cust.name}`);
+        } else if (tierDiscount > 0) {
             setDiscountMode('percent');
             setDiscount(tierDiscount);
             toast.success(`Applied ${tierDiscount}% ${cust.tier || cust.customer_type} wholesale discount!`);
@@ -2075,6 +2125,12 @@ export default function POSPage() {
                         <kbd className="text-primary font-bold">F4</kbd> Rate Override
                     </button>
                     <button
+                        onClick={() => setShowStockQuery(true)}
+                        className="inline-flex items-center gap-1 font-mono text-moonstone bg-surface-navy px-1.5 py-0.5 rounded border border-surface-hover hover:border-primary cursor-pointer text-[11px]"
+                    >
+                        <kbd className="text-primary font-bold">Alt+Q</kbd> Stock Query
+                    </button>
+                    <button
                         onClick={handleParkCart}
                         className="inline-flex items-center gap-1 font-mono text-moonstone bg-surface-navy px-1.5 py-0.5 rounded border border-surface-hover hover:border-primary cursor-pointer text-[11px]"
                     >
@@ -2473,6 +2529,22 @@ export default function POSPage() {
                                                 >
                                                     <Tag size={10} />
                                                     [F4 Rate]
+                                                </button>
+                                                <button
+                                                    onClick={() =>
+                                                        setCart((prev) =>
+                                                            prev.map((c) => {
+                                                                if (c.id !== item.id) return c;
+                                                                const nextActual = (c.actualQuantity ?? c.quantity) + 1;
+                                                                if (c.stock !== undefined && nextActual > c.stock) return c;
+                                                                return { ...c, actualQuantity: nextActual };
+                                                            })
+                                                        )
+                                                    }
+                                                    className="text-[10px] text-emerald-400 hover:underline font-mono bg-emerald-500/10 px-1.5 py-0.5 rounded"
+                                                    title="Add 1 free/scheme unit (deducts stock without billing)"
+                                                >
+                                                    +Free ({Math.max(0, (item.actualQuantity ?? item.quantity) - item.quantity)})
                                                 </button>
                                             </div>
                                         </div>
@@ -3539,6 +3611,7 @@ export default function POSPage() {
                     )}
                 </DialogContent>
             </Dialog>
+            <StockQueryDialog open={showStockQuery} onOpenChange={setShowStockQuery} />
         </div>
     );
 }

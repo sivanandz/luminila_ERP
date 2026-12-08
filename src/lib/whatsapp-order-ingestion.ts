@@ -18,6 +18,16 @@ import { createSaleFromChat } from './chat-sales';
 import { withTenantFilter } from './whatsapp-crm';
 import type { WPPMessage } from './whatsapp';
 
+/** WA-8: bounded, deterministic key from the whole message id (FNV-1a; browser-safe). */
+function hashMessageId(id: string): string {
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < id.length; index += 1) {
+        hash ^= id.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, "0");
+}
+
 export interface IngestedOrderItem {
     sku?: string;
     name: string;
@@ -104,7 +114,10 @@ export async function ingestWhatsAppCatalogOrder(
             pincode: customerInfo.pincode,
             // One message is one order: a retried ingestion of the same message
             // resolves to the same order instead of duplicating it (CO-12).
-            idempotencyKey: `CATALOG-${String(message.id || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 32)}`,
+            // WA-8: hashing the WHOLE id, not its first 32 chars — those are the
+            // sender JID prefix, so two catalog messages of one customer collided
+            // and the second order resolved as a duplicate of the first.
+            idempotencyKey: message.id ? `CATALOG-${hashMessageId(String(message.id))}` : undefined,
         });
 
         return {

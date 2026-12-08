@@ -128,7 +128,12 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-    const session = await authenticateOperator(req, undefined);
+    // SEC-4: authenticate against the tenant named in the body. Without the
+    // hint a non-primary tenant's token was verified against the primary
+    // instance and every save returned 401.
+    const body = await req.json().catch(() => ({}));
+    const hintEmail = typeof body?.accountEmail === 'string' ? body.accountEmail.trim().toLowerCase() : undefined;
+    const session = await authenticateOperator(req, hintEmail);
     if (!session.ok || !session.client) {
         return NextResponse.json(
             { success: false, error: session.error },
@@ -147,10 +152,17 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'No tenant on this session.' }, { status: 400 });
     }
 
-    const body = await req.json().catch(() => ({}));
     const incoming: SecretPayload = {};
     for (const field of SECRET_FIELDS) {
         if (typeof body?.[field] === 'string') incoming[field] = body[field];
+    }
+    // SEC-4: without the registry key these values would be stored in plaintext
+    // in a row every tenant member can read. Fail closed like the e-way route.
+    if (SECRET_FIELDS.some((field) => (incoming[field] || '').length > 0) && !registryKey()) {
+        return NextResponse.json(
+            { success: false, error: 'Secret storage is not configured (TENANT_REGISTRY_KEY is unset).' },
+            { status: 503 }
+        );
     }
 
     const row = await loadSecretsRow(session.client, tenant);

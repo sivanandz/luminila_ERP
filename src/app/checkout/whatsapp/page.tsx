@@ -278,6 +278,7 @@ function ExpressCheckoutContent() {
         }
 
         setProcessingPayment(true);
+        let gatewayOpened = false;
         try {
             const payIntent = await callFlashDropApi({
                 action: "pay-intent",
@@ -341,12 +342,15 @@ function ExpressCheckoutContent() {
                 },
             });
             checkout.open();
+            gatewayOpened = true;
         } catch (err) {
             toast.error("Payment initiation failed: " + (err instanceof Error ? err.message : String(err)));
         } finally {
-            // Every early return (sold out, gateway unavailable, script blocked)
-            // must re-enable the button; leaving it spinning was a dead end.
-            setProcessingPayment(false);
+            // WA-9: `checkout.open()` returns immediately, so resetting the busy
+            // state in `finally` re-enabled the button while the payment modal
+            // was still open. Only the early returns/errors reset it here; the
+            // modal's own handler/ondismiss release it otherwise.
+            if (!gatewayOpened) setProcessingPayment(false);
         }
     };
 

@@ -10,6 +10,7 @@ import {
     validateBackup,
     type BackupData,
 } from '../lib/backup';
+import { redactSettingsRow } from '../lib/database-snapshot';
 
 let passed = 0;
 let failed = 0;
@@ -75,6 +76,21 @@ test('an old backup is flagged, a fresh one is not', () => {
 
 test('an unparseable date is treated as stale', () => {
     assert.equal(isBackupOlderThan('not-a-date', 1), true);
+});
+
+test('secrets nested inside a JSON setting value are redacted, other fields are kept', () => {
+    const row = {
+        id: 'r1',
+        key: 'store_config',
+        value: { storeName: 'Niththigal', gateway: [{ api_key: 'k', label: 'Razorpay' }], notes: 'open 10-7' },
+    };
+    assert.deepEqual(redactSettingsRow(row), {
+        id: 'r1',
+        key: 'store_config',
+        value: { storeName: 'Niththigal', gateway: [{ api_key: '[REDACTED]', label: 'Razorpay' }], notes: 'open 10-7' },
+    });
+    // A secret-named setting still loses its whole value.
+    assert.equal((redactSettingsRow({ id: 'r2', key: 'gateway_secrets', value: { a: 1 } }) as { value: string }).value, '[REDACTED]');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

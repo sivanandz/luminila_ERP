@@ -44,6 +44,15 @@ const reports = [
         bgColor: "bg-blue-500/10",
         href: "/reports/stock",
     },
+    {
+        id: "accounting",
+        title: "Accounting, GSTR-3B & Tally",
+        description: "GSTR-3B/2B ITC, Daybook, P&L statement & Tally XML export",
+        icon: FileSpreadsheet,
+        color: "text-amber-400",
+        bgColor: "bg-amber-500/10",
+        href: "/reports/accounting",
+    },
 ];
 
 export default function ReportsPage() {

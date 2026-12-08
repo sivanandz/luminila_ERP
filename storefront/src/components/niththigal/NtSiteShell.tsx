@@ -37,7 +37,10 @@ export function NtSiteShell({ children }: { children: React.ReactNode }) {
         }
         const families = [...new Set(extra)]
             .map((font) => {
-                const name = font.trim().replace(/\s+/g, "+");
+                // SF-13: encodeURIComponent encodes a literal "+" as %2B, which
+                // Google Fonts rejects; encode the raw name and turn the spaces
+                // into "+" afterwards instead.
+                const name = font.trim();
                 return `family=${encodeURIComponent(name).replace(/%20/g, "+")}:wght@400;500;600;700`;
             })
             .join("&");

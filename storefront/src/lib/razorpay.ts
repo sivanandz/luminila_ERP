@@ -58,7 +58,7 @@ export async function openRazorpayCheckout(options: RazorpayPaymentOptions) {
 
     const rzpOptions = {
         key: razorpayKey,
-        amount: options.amount * 100, // Amount in paise
+        amount: Math.round(options.amount * 100), // SF-13: paise must be an integer
         currency: "INR",
         ...(options.orderId ? { order_id: options.orderId } : {}),
         // Omit optional fields rather than filling them with placeholder data:
