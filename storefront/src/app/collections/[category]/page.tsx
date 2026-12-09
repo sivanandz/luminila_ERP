@@ -23,9 +23,12 @@ export const dynamicParams = false;
 
 export async function generateStaticParams() {
     const catalog = await getBuildCatalog();
-    return catalog.categories
+    const categories = catalog.categories
         .filter((category) => category.count > 0)
         .map((category) => ({ category: category.slug }));
+    // output:export rejects a dynamic route with zero paths (empty catalogue at
+    // build time). Emit one sentinel that the page renders as notFound().
+    return categories.length > 0 ? categories : [{ category: "__empty__" }];
 }
 
 export async function generateMetadata({

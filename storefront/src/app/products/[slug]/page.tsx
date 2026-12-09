@@ -106,9 +106,12 @@ function stockLabelFor(
 
 export async function generateStaticParams() {
     const catalog = await getBuildCatalog();
-    return catalog.products
+    const slugs = catalog.products
         .map((product) => ({ slug: catalog.slugByProductId[product.id] }))
         .filter((entry): entry is { slug: string } => Boolean(entry.slug));
+    // output:export rejects a dynamic route with zero paths (empty catalogue at
+    // build time). Emit one sentinel that the page renders as notFound().
+    return slugs.length > 0 ? slugs : [{ slug: "__empty__" }];
 }
 
 export async function generateMetadata({

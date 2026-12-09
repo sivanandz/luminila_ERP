@@ -114,3 +114,4 @@ scratch/
 vault/
 temp_*.txt
 .wiki/raw/
+.playwright-mcp/
