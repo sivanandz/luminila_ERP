@@ -529,7 +529,10 @@ async function bootSession({ session, sessionData, phoneNumber, onLinkCode, alia
             updatesLog: false,
             browserArgs: BROWSER_ARGS,
             autoClose: 0, // 0 disables auto-closing the browser on idle or sync
-            deviceSyncTimeout: 300000,
+            // A non-zero deviceSyncTimeout schedules startAutoClose(deviceSyncTimeout),
+            // which closed the automation browser (and killed the sidecar) 5 minutes
+            // after login. The dashboard keeps the session open, so keep it off.
+            deviceSyncTimeout: 0,
             waitForLogin: false,
             puppeteerOptions: {
                 headless: true,
