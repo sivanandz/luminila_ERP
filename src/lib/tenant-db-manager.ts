@@ -214,12 +214,27 @@ function isPortOccupied(port: number, timeoutMs = 800): Promise<boolean> {
 /**
  * Discover which port the primary PocketBase instance is running on (8090 or 8091)
  */
+const PRIMARY_PORT_TTL_MS = 30_000;
+let primaryPortCache: { port: number; at: number } | null = null;
+
 export async function resolvePrimaryPocketBasePort(): Promise<number> {
-    if (await isPocketBasePortHealthy(8091)) return 8091;
-    if (await isPocketBasePortHealthy(8090)) return 8090;
-    const envUrl = process.env.PB_URL || process.env.NEXT_PUBLIC_POCKETBASE_URL || '';
-    const match = envUrl.match(/:(\d+)/);
-    return match ? parseInt(match[1], 10) : 8091;
+    // Runs on every authenticated request. Probing both candidate ports costs
+    // ~2 health-check timeouts when PB is elsewhere, so cache the answer for a
+    // short TTL; a PB restart on a new port re-resolves within 30 s.
+    const now = Date.now();
+    if (primaryPortCache && now - primaryPortCache.at < PRIMARY_PORT_TTL_MS) {
+        return primaryPortCache.port;
+    }
+    let port: number;
+    if (await isPocketBasePortHealthy(8091)) port = 8091;
+    else if (await isPocketBasePortHealthy(8090)) port = 8090;
+    else {
+        const envUrl = process.env.PB_URL || process.env.NEXT_PUBLIC_POCKETBASE_URL || '';
+        const match = envUrl.match(/:(\d+)/);
+        port = match ? parseInt(match[1], 10) : 8091;
+    }
+    primaryPortCache = { port, at: now };
+    return port;
 }
 
 /**
