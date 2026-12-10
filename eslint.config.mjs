@@ -1,6 +1,8 @@
 import { defineConfig, globalIgnores } from "eslint/config";
 import nextVitals from "eslint-config-next/core-web-vitals";
 import nextTs from "eslint-config-next/typescript";
+import reactHooks from "eslint-plugin-react-hooks";
+import react from "eslint-plugin-react";
 
 const eslintConfig = defineConfig([
   ...nextVitals,
@@ -18,6 +20,9 @@ const eslintConfig = defineConfig([
     "pocketbase/**",
     "src-tauri/**",
     "scratch/**",
+    // Agent/run artifacts and local tool output — never linted.
+    ".swarm/**",
+    ".playwright-mcp/**",
     // Machine-owned agent artifacts:
     ".zcode/**",
     // Nested Next.js apps' build output and scratch/example trees — the flat
@@ -36,6 +41,9 @@ const eslintConfig = defineConfig([
     "docs/migrations-draft/**",
   ]),
   {
+    // Declare the plugin here too: rules in a config object must resolve their
+    // plugin from the same object (flat config), not from eslint-config-next.
+    plugins: { "react-hooks": reactHooks, react },
     rules: {
       "@typescript-eslint/no-unused-vars": [
         "warn",

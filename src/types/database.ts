@@ -34,6 +34,8 @@ export interface Product extends PBRecord {
     is_active: boolean;
     /** GST percentage for this product. 0/absent means "use the category default". */
     gst_rate?: number;
+    /** DB-persisted product GST rate (products.tax_rate); preferred over gst_rate. */
+    tax_rate?: number;
     /** Explicit 0% GST (exempt) — distinct from an unconfigured gst_rate. */
     gst_exempt?: boolean;
     hsn_code?: string;

@@ -6,7 +6,7 @@
 import ExcelJS from 'exceljs';
 import { accountScopeEmail, getCurrentTenantEmail, pb, sanitizeFilter } from './pocketbase';
 import { calculateLandedUnitCosts, reconcilePOWithInwardBatch, decodePOMetadata } from './purchase';
-import { computeNextSkuSequence, generateParentSKU } from './sku-generator';
+import { nextSku } from './quick-product';
 
 export interface InventoryImportRow {
     rowNumber: number;
@@ -25,6 +25,11 @@ export interface InventoryImportRow {
     location?: string;
     description?: string;
     po_reference?: string;
+    craft?: string;
+    plating?: string;
+    occasion?: string;
+    base_metal?: string;
+    image_url?: string;
 }
 
 export interface RowValidationError {
@@ -56,6 +61,11 @@ export interface ImportCommitResult {
 }
 
 const TEMPLATE_SETTING_KEY = 'inventory_import_template_xlsx';
+// Bump whenever the template columns/instructions change: a persisted or cached
+// older template is regenerated instead of being served stale.
+const TEMPLATE_VERSION = 2;
+const TEMPLATE_CACHE_TTL_MS = 5 * 60 * 1000;
+const templateBufferCache = new Map<string, { buf: Buffer; at: number }>();
 
 /**
  * Builds the comprehensive Excel workbook template for bulk inventory upload.
@@ -88,6 +98,12 @@ export async function generateInventoryImportTemplateWorkbook(): Promise<ExcelJS
         { header: 'Location / Tray', key: 'location', width: 20 },
         { header: 'Description', key: 'description', width: 35 },
         { header: 'Purchase Order Ref', key: 'po_reference', width: 28 },
+        // Optional attributes mirrored from the quick-add product model.
+        { header: 'Craft / Style', key: 'craft', width: 20 },
+        { header: 'Plating', key: 'plating', width: 16 },
+        { header: 'Occasion', key: 'occasion', width: 16 },
+        { header: 'Base Metal', key: 'base_metal', width: 16 },
+        { header: 'Image URL', key: 'image_url', width: 40 },
     ];
 
     dataSheet.columns = columns;
@@ -256,6 +272,12 @@ export async function generateInventoryImportTemplateWorkbook(): Promise<ExcelJS
         ['Location / Tray', 'OPTIONAL. Physical storage location (e.g., Showcase Tray A, Vault 1, Locker 2).'],
         ['Description', 'OPTIONAL. Detailed notes, design details, or hallmark certifications.'],
         ['Purchase Order Ref', 'OPTIONAL. Tag items to a Purchase Order reference number (e.g., PO-GEN-20261019-180532). Auto-reconciles inward cost and absorbs GST/shipping overheads into landed cost if configured.'],
+        ['Craft / Style', 'OPTIONAL. Craft or style label, same field as quick add (e.g., Temple, Kundan, Oxidised).'],
+        ['Plating', 'OPTIONAL. Plating/finish (e.g., 1 Gram Gold, Rhodium, Antique).'],
+        ['Occasion', 'OPTIONAL. Occasion tag (e.g., Bridal, Daily, Festive).'],
+        ['Base Metal', 'OPTIONAL. Base metal for imitation pieces (e.g., Brass, Copper, Alloy).'],
+        ['Image URL', 'OPTIONAL. Public https image URL for the product photo.'],
+        ['Column Colours', 'Blue headers = REQUIRED (Name, Category, Selling Price, Stock). Orange = jewellery specs. Grey = optional.'],
         ['------------------', '-----------------------------------------------------------------------------------'],
         ['File Formats', 'Save and upload this file as .xlsx or .csv. Headers must not be removed.'],
         ['Data Isolation', 'Uploaded inventory is strictly partitioned and accessible only to your authenticated store account.'],
@@ -329,6 +351,7 @@ export async function persistDefaultTemplateToDatabase(pbClient = pb): Promise<v
         contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         size: buffer.byteLength,
         generatedAt: new Date().toISOString(),
+        version: TEMPLATE_VERSION,
         base64: base64Data,
     };
 
@@ -381,8 +404,16 @@ export async function downloadInventoryTemplate(): Promise<void> {
  * Retrieves the template buffer from the database, or generates and caches it if missing.
  */
 export async function getTemplateBufferFromDatabase(pbClient = pb): Promise<Buffer> {
+    const userEmail = getCurrentTenantEmail()
+        || (pbClient.authStore.model as { email?: string } | null)?.email?.trim().toLowerCase()
+        || '';
+    const cacheKey = `${userEmail || 'default'}:v${TEMPLATE_VERSION}`;
+    const cached = templateBufferCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < TEMPLATE_CACHE_TTL_MS) {
+        return cached.buf;
+    }
+
     try {
-        const userEmail = (pbClient.authStore.model as { email?: string } | null)?.email?.trim().toLowerCase() || '';
         const filter = userEmail ? `key="${TEMPLATE_SETTING_KEY}" && account_email="${userEmail}"` : `key="${TEMPLATE_SETTING_KEY}"`;
 
         const record = await pbClient
@@ -392,8 +423,10 @@ export async function getTemplateBufferFromDatabase(pbClient = pb): Promise<Buff
 
         if (record && record.value) {
             const parsed = typeof record.value === 'string' ? JSON.parse(record.value) : record.value;
-            if (parsed.base64) {
-                return Buffer.from(parsed.base64, 'base64');
+            if (parsed.base64 && parsed.version === TEMPLATE_VERSION) {
+                const buf = Buffer.from(parsed.base64, 'base64');
+                templateBufferCache.set(cacheKey, { buf, at: Date.now() });
+                return buf;
             }
         }
     } catch {
@@ -401,8 +434,36 @@ export async function getTemplateBufferFromDatabase(pbClient = pb): Promise<Buff
     }
 
     const workbook = await generateInventoryImportTemplateWorkbook();
-    const buffer = await workbook.xlsx.writeBuffer();
-    return Buffer.from(buffer);
+    const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+    templateBufferCache.set(cacheKey, { buf: buffer, at: Date.now() });
+
+    // Self-heal: persist so other processes (and cache expiry) serve the same
+    // version instead of regenerating the ~1 s workbook on every request.
+    try {
+        const payload = {
+            filename: 'luminila_inventory_import_template.xlsx',
+            contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            size: buffer.byteLength,
+            generatedAt: new Date().toISOString(),
+            version: TEMPLATE_VERSION,
+            base64: buffer.toString('base64'),
+        };
+        const filter = userEmail ? `key="${TEMPLATE_SETTING_KEY}" && account_email="${userEmail}"` : `key="${TEMPLATE_SETTING_KEY}"`;
+        const existing = await pbClient.collection('store_settings').getFirstListItem(filter).catch(() => null);
+        if (existing) {
+            await pbClient.collection('store_settings').update(existing.id, { value: JSON.stringify(payload), category: 'inventory' });
+        } else {
+            await pbClient.collection('store_settings').create({
+                key: TEMPLATE_SETTING_KEY,
+                value: JSON.stringify(payload),
+                category: 'inventory',
+                account_email: userEmail,
+            });
+        }
+    } catch {
+        // Persisting is an optimization; serving the generated buffer still works.
+    }
+    return buffer;
 }
 
 /**
@@ -567,6 +628,11 @@ export async function parseInventoryImportFile(
     const locationCol = getColIndex(['location', 'tray', 'rack']);
     const descCol = getColIndex(['description', 'notes', 'desc']);
     const poRefCol = getColIndex(['purchaseorder', 'poreference', 'po_ref', 'ponumber', 'po_number', 'po#', 'poref', 'po']);
+    const craftCol = getColIndex(['craft', 'style']);
+    const platingCol = getColIndex(['plating', 'finish']);
+    const occasionCol = getColIndex(['occasion']);
+    const baseMetalCol = getExactColIndex(['basemetal']);
+    const imageCol = getColIndex(['imageurl', 'image', 'photourl']);
 
     if (!nameCol) {
         throw new Error('Required column "Product Name" was not found in the uploaded file.');
@@ -612,6 +678,11 @@ export async function parseInventoryImportFile(
         const rawLocation = String(getVal(locationCol) || '').trim();
         const rawDesc = String(getVal(descCol) || '').trim();
         const rawPoRef = String(getVal(poRefCol) || '').trim();
+        const rawCraft = String(getVal(craftCol) || '').trim();
+        const rawPlating = String(getVal(platingCol) || '').trim();
+        const rawOccasion = String(getVal(occasionCol) || '').trim();
+        const rawBaseMetal = String(getVal(baseMetalCol) || '').trim();
+        const rawImage = String(getVal(imageCol) || '').trim();
 
         // B-14: only skip a spacer row when EVERY mapped cell is empty. A row
         // with just cost/weight/description filled used to vanish silently and
@@ -621,6 +692,7 @@ export async function parseInventoryImportFile(
             rawName, rawSku, rawCat, rawPrice, rawCost, rawStock, rawHsn,
             rawMaterial, rawPurity, rawGrossWeight, rawNetWeight,
             rawMakingCharges, rawLocation, rawDesc, rawPoRef,
+            rawCraft, rawPlating, rawOccasion, rawBaseMetal, rawImage,
         ].some((value) => value !== undefined && value !== null && String(value).trim() !== '');
         if (!rowHasData) {
             continue;
@@ -631,6 +703,12 @@ export async function parseInventoryImportFile(
         // Validation 1: Product Name
         if (!rawName) {
             errors.push('Product Name is required.');
+        }
+
+        // Validation 1b: Category is marked required in the template; enforce it
+        // here too (the importer used to accept blank categories silently).
+        if (!rawCat) {
+            errors.push('Category is required.');
         }
 
         // Validation 2: Selling Price. B-13: validate the plain decimal text
@@ -720,6 +798,11 @@ export async function parseInventoryImportFile(
                 location: rawLocation || 'Showcase Tray A',
                 description: rawDesc || undefined,
                 po_reference: rawPoRef || undefined,
+                craft: rawCraft || undefined,
+                plating: rawPlating || undefined,
+                occasion: rawOccasion || undefined,
+                base_metal: rawBaseMetal || undefined,
+                image_url: rawImage || undefined,
             });
         }
     }
@@ -886,12 +969,11 @@ export async function commitBulkInventoryImport(
                 }
             }
 
-            // 2. Generate unique SKU if missing
-            // H-37: timestamp+random collides for ~58% of 40 blank-SKU rows and
-            // bypasses the race-safe allocator. Use the real sequence instead.
+            // 2. Generate a category-based SKU if missing, using the same scheme
+            // as quick add (RIN-0001) so both entry paths mint compatible codes.
             const finalSku = item.sku && item.sku.trim().length > 0
                 ? item.sku.trim()
-                : generateParentSKU('GEN', 'GEN', 'GEN', await computeNextSkuSequence('GENGENGEN'));
+                : nextSku(item.category, Array.from(seenSkus));
 
             if (seenSkus.has(finalSku.toLowerCase())) {
                 failureCount++;
@@ -917,12 +999,21 @@ export async function commitBulkInventoryImport(
                 base_price: item.base_price,
                 cost_price: finalCost,
                 hsn_code: item.hsn_code || '7113',
+                // Jewelry HSNs (7113/7117…) are 3% GST; leaving tax_rate unset
+                // made invoices for imported products compute zero tax.
+                tax_rate: 3,
                 gross_weight: item.gross_weight,
                 net_weight: item.net_weight,
                 purity_karat: item.purity,
                 making_charges: item.making_charges,
                 location: item.location || 'Showcase Tray A',
                 description: item.description || (effPoRef ? `Inward stock under PO: ${effPoRef}` : ''),
+                craft: item.craft || '',
+                plating: item.plating || '',
+                occasion: item.occasion || '',
+                base_metal: item.base_metal || '',
+                image_url: item.image_url || '',
+                image_data: item.image_url || '',
                 is_active: true,
             });
             createdProductId = product.id;

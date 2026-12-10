@@ -304,7 +304,11 @@ export async function getStoreSettings(db: typeof pb = pb): Promise<StoreSetting
     const pb = db;
     try {
         const settings: StoreSettingsAccumulator = { ...REAL_STORE_DEFAULTS };
-        const tenantEmail = db.authStore.record?.email?.trim().toLowerCase() || getCurrentTenantEmail();
+        // Settings rows are keyed by the tenant (account_email). Prefer the
+        // tenant-aware resolver over the raw login email: a staff login uses a
+        // personal address, and reading settings by it looked "unconfigured"
+        // (GST registered → false, zero-GST invoices).
+        const tenantEmail = (getCurrentTenantEmail() || db.authStore.record?.email || '').trim().toLowerCase();
         const currentUserId = pb.authStore.record?.id;
 
         // 1. Check localStorage first (fast client-side reactive store scoped to tenant)
@@ -1336,7 +1340,7 @@ export async function createInvoiceFromSale(saleId: string): Promise<Invoice> {
             grossPaise: toPaise((item.quantity || 0) * (item.unit_price || 0)),
             gstRate: resolveLineGstRate(
                 item.gst_rate,
-                product?.gst_rate,
+                product?.tax_rate ?? product?.gst_rate,
                 isGstRegistered,
                 getGSTRateForHSN(hsnCode),
                 product?.gst_exempt

@@ -214,6 +214,8 @@ export async function createDraftProduct(
         cost_price: costPrice,
         channel_prices: input.channelPrices || {},
         hsn_code: input.hsnCode || DEFAULT_HSN,
+        // Jewelry HSNs are 3% GST; unset tax_rate produced zero-GST invoices.
+        tax_rate: 3,
         image_url: input.imageUrl || "",
         image_data: input.imageData || input.imageUrl || "",
         location: input.location || DEFAULT_LOCATION,

@@ -474,6 +474,18 @@ export function QuickAddProductDialog({
             toast.error("Enter a cost price or a shop selling price first.");
             return;
         }
+        // Mandatory fields are the same as the Excel template: Name, Category,
+        // Selling Price, Stock. Stock may be 0, but the field must be filled.
+        // "Uncategorized" resolves to an empty category id, so treat it as unset.
+        const chosenCategory = effectiveCategory.trim();
+        if (!chosenCategory || chosenCategory.toLowerCase() === "uncategorized") {
+            toast.error("Choose a category — it is required, same as the Excel template.");
+            return;
+        }
+        if (String(stock).trim() === "") {
+            toast.error("Enter the stock quantity (0 is allowed).");
+            return;
+        }
 
         saveInFlightRef.current = true;
         setSaving(true);

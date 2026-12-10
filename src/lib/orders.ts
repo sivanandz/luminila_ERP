@@ -99,7 +99,7 @@ interface SalesOrderItemRecord {
     product?: string;
     variant?: string;
     expand?: {
-        product?: { name?: string; hsn_code?: string; gst_rate?: number; gst_exempt?: boolean };
+        product?: { name?: string; hsn_code?: string; gst_rate?: number; tax_rate?: number; gst_exempt?: boolean };
     };
 }
 
@@ -757,9 +757,11 @@ export async function generateInvoiceFromOrder(orderId: string, db: typeof pb = 
                 ? 0
                 : item.tax_rate && item.tax_rate > 0
                   ? item.tax_rate
-                  : product?.gst_rate && product.gst_rate > 0
-                    ? product.gst_rate
-                    : getGSTRateForHSN(product?.hsn_code || '');
+                  : product?.tax_rate && product.tax_rate > 0
+                    ? product.tax_rate
+                    : product?.gst_rate && product.gst_rate > 0
+                      ? product.gst_rate
+                      : getGSTRateForHSN(product?.hsn_code || '');
             const gstRate = isGstRegistered ? configuredRate : 0;
 
             if (pricesIncludeGst) {

@@ -52,6 +52,8 @@ export interface Product {
     base_metal?: string;
     /** GST percentage; 0/absent means "use the category default". */
     gst_rate?: number;
+    /** DB-persisted product GST rate (products.tax_rate); preferred over gst_rate. */
+    tax_rate?: number;
     /** Explicit 0% GST (exempt), distinct from an unset gst_rate. */
     gst_exempt?: boolean;
     base_unit?: string;

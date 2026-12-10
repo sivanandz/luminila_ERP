@@ -1341,7 +1341,8 @@ export async function processExchange(
     // product rate), so the exchange invoice and the balance agree (RET-14).
     const pricedItems: ExchangeItem[] = newItems.map((line) => {
         const productRate = Number(
-            (variantCache.get(line.variant_id)?.expand?.product as Product | undefined)?.gst_rate
+            (variantCache.get(line.variant_id)?.expand?.product as Product | undefined)?.tax_rate
+            ?? (variantCache.get(line.variant_id)?.expand?.product as Product | undefined)?.gst_rate
         );
         const ownRate = Number(line.gst_rate);
         const resolved = Number.isFinite(ownRate) && ownRate > 0
