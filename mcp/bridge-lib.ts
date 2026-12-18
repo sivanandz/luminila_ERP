@@ -565,6 +565,16 @@ export function runExchange(options: ExchangeOptions): Promise<ExchangeOutcome> 
             handleResponse(parsed as JsonRpcResponseMessage);
         };
 
+        // A single trailing CR right before the LF is a CRLF terminator, not
+        // line content; exclude it from the 4 MiB content cap in both the
+        // completed-line and pending-chunk checks. A pending chunk ending in
+        // CR is held until the next byte arrives: LF completes the CRLF line,
+        // any other byte makes the CR (and the over-cap total) content.
+        const lineContentLength = (buffer: Buffer): number =>
+            buffer.length > 0 && buffer[buffer.length - 1] === 0x0d
+                ? buffer.length - 1
+                : buffer.length;
+
         const onStdoutData = (chunk: Buffer) => {
             if (settled) return;
             let start = 0;
@@ -580,7 +590,7 @@ export function runExchange(options: ExchangeOptions): Promise<ExchangeOutcome> 
                 } else {
                     lineBuffer = piece;
                 }
-                if (lineBuffer.length > MAX_RESPONSE_LINE_BYTES) {
+                if (lineContentLength(lineBuffer) > MAX_RESPONSE_LINE_BYTES) {
                     fail(new BridgeFailure('BRIDGE_SERVER_EXIT', SERVER_EXIT_MESSAGE));
                     return;
                 }
@@ -592,7 +602,8 @@ export function runExchange(options: ExchangeOptions): Promise<ExchangeOutcome> 
                 const rest = chunk.subarray(start);
                 stdoutChunks.push(rest);
                 stdoutPendingBytes += rest.length;
-                if (stdoutPendingBytes > MAX_RESPONSE_LINE_BYTES) {
+                const effectivePending = stdoutPendingBytes - rest.length + lineContentLength(rest);
+                if (effectivePending > MAX_RESPONSE_LINE_BYTES) {
                     fail(new BridgeFailure('BRIDGE_SERVER_EXIT', SERVER_EXIT_MESSAGE));
                 }
             }
