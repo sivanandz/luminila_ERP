@@ -847,6 +847,160 @@ test('bridge rejects a server response line over the 4 MiB cap including the com
     }
 });
 
+// ---------------------------------------------------------------------------
+// Current stdin line framing: exact 4 MiB content cap with LF / CRLF terminators.
+// A single trailing CR before LF is a terminator, not line content (contract
+// §9.2 "max 4 MiB line"); the bridge must accept exactly 4 MiB content bytes
+// with either terminator and reject 4 MiB + 1 content bytes.
+// ---------------------------------------------------------------------------
+
+type ResponseLineTerminator = 'lf' | 'crlf' | 'split-crlf';
+
+function writeExactResponseServer(
+    dir: string,
+    fileName: string,
+    contentBytes: number,
+    terminator: ResponseLineTerminator
+): string {
+    const prefix = '{"jsonrpc":"2.0","id":1,"result":{"pad":"';
+    const suffix = '"}}';
+    const padLen = contentBytes - prefix.length - suffix.length;
+    assert.ok(padLen >= 0, `contentBytes ${contentBytes} too small for the response envelope`);
+    const file = path.join(dir, fileName);
+    const script = [
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.once('data', () => {",
+        `  const body = ${JSON.stringify(prefix)} + 'A'.repeat(${padLen}) + ${JSON.stringify(suffix)};`,
+        `  const terminator = ${JSON.stringify(terminator)};`,
+        "  if (terminator === 'lf') {",
+        "    process.stdout.write(body + '\\n');",
+        "  } else if (terminator === 'crlf') {",
+        "    process.stdout.write(body + '\\r\\n');",
+        "  } else {",
+        // Split the CRLF terminator so the CR ends one stdout chunk and the LF starts the next.
+        "    process.stdout.write(body + '\\r');",
+        "    setTimeout(() => process.stdout.write('\\n'), 150);",
+        "  }",
+        '});',
+    ].join('\n');
+    writeFileSync(file, script);
+    return file;
+}
+
+function runExactResponseCall(serverFile: string): Promise<BridgeRunResult> {
+    return runBridge(
+        ['--server', serverFile, '--protocol', '2026-07-28', 'call', 'get_store_overview', '{}'],
+        { env: { FAKE_MCP_MODE: 'normal' } }
+    );
+}
+
+function assertExactResponseAccepted(result: BridgeRunResult): void {
+    assert.equal(result.code, 0, result.stderr);
+    const envelope = parseJsonStdout(result.stdout);
+    assert.equal(envelope.ok, true);
+    assert.equal(envelope.tool, 'get_store_overview');
+    assert.equal(envelope.protocolVersion, '2026-07-28');
+    assert.deepEqual(envelope.content, []);
+}
+
+function assertExactResponseRejected(result: BridgeRunResult): void {
+    assert.equal(result.code, 2);
+    const envelope = parseJsonStdout(result.stdout);
+    const error = envelope.error as Record<string, unknown>;
+    assert.equal(error.code, 'BRIDGE_SERVER_EXIT');
+    assert.equal(error.message, 'The MCP server exited before responding.');
+}
+
+test('bridge accepts a response line of exactly 4 MiB content bytes terminated by LF', async () => {
+    const dir = makeTempDir();
+    try {
+        const serverFile = writeExactResponseServer(dir, 'exact-lf.mjs', MAX_RESPONSE_LINE_BYTES, 'lf');
+        assertExactResponseAccepted(await runExactResponseCall(serverFile));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('bridge accepts a response line of exactly 4 MiB content bytes terminated by CRLF', async () => {
+    const dir = makeTempDir();
+    try {
+        const serverFile = writeExactResponseServer(dir, 'exact-crlf.mjs', MAX_RESPONSE_LINE_BYTES, 'crlf');
+        assertExactResponseAccepted(await runExactResponseCall(serverFile));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('bridge accepts a response line of 4 MiB - 1 content bytes terminated by CRLF', async () => {
+    const dir = makeTempDir();
+    try {
+        const serverFile = writeExactResponseServer(
+            dir,
+            'under-crlf.mjs',
+            MAX_RESPONSE_LINE_BYTES - 1,
+            'crlf'
+        );
+        assertExactResponseAccepted(await runExactResponseCall(serverFile));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('bridge accepts an exact 4 MiB CRLF response line split across chunks between CR and LF', async () => {
+    const dir = makeTempDir();
+    try {
+        const serverFile = writeExactResponseServer(
+            dir,
+            'split-crlf.mjs',
+            MAX_RESPONSE_LINE_BYTES,
+            'split-crlf'
+        );
+        assertExactResponseAccepted(await runExactResponseCall(serverFile));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('bridge rejects a response line of 4 MiB + 1 content bytes terminated by LF', async () => {
+    const dir = makeTempDir();
+    try {
+        const serverFile = writeExactResponseServer(dir, 'over-lf.mjs', MAX_RESPONSE_LINE_BYTES + 1, 'lf');
+        assertExactResponseRejected(await runExactResponseCall(serverFile));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('bridge rejects a response line of 4 MiB + 1 content bytes terminated by CRLF', async () => {
+    const dir = makeTempDir();
+    try {
+        const serverFile = writeExactResponseServer(
+            dir,
+            'over-crlf.mjs',
+            MAX_RESPONSE_LINE_BYTES + 1,
+            'crlf'
+        );
+        assertExactResponseRejected(await runExactResponseCall(serverFile));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('bridge rejects a 4 MiB + 1 CRLF response line split across chunks between CR and LF', async () => {
+    const dir = makeTempDir();
+    try {
+        const serverFile = writeExactResponseServer(
+            dir,
+            'over-split-crlf.mjs',
+            MAX_RESPONSE_LINE_BYTES + 1,
+            'split-crlf'
+        );
+        assertExactResponseRejected(await runExactResponseCall(serverFile));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('call bad-json mode: exit 2 BRIDGE_SERVER_EXIT', async () => {
     const result = await runBridge(
         ['--server', FIXTURE_REL, '--protocol', '2026-07-28', 'call', 'get_store_overview', '{"days":7}'],
