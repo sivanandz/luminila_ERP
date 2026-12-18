@@ -6,6 +6,8 @@
  * performs no PocketBase I/O.
  */
 
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { format } from 'node:util';
 import { capText, redactSecrets } from '../src/lib/ai/guardrails';
 import { McpConfigError, resolveMcpConfig, type McpConfig } from './config';
@@ -19,7 +21,7 @@ const MESSAGE_TOO_LARGE_LINE =
 const INTERNAL_ERROR_LINE =
     '{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error.","data":{"code":"INTERNAL_ERROR"}}}';
 
-function setupConsoleScrub(config: McpConfig): void {
+export function setupConsoleScrub(config: McpConfig): void {
     const write = (level: string, args: unknown[]): void => {
         const formatted = format(...(args as [unknown, ...unknown[]]));
         if (formatted.startsWith('AI activity log could not be written:')) {
@@ -106,7 +108,13 @@ function runStdioLoop(handler: Handler): Promise<number> {
                     processLine(full);
                     continue;
                 }
-                if (buffer.length + data.length > MAX_LINE_BYTES) {
+                // A trailing CR may be the first half of a CRLF split across
+                // chunks; it is excluded from the cap and trimmed once LF or
+                // EOF arrives (matching the complete-line and EOF paths).
+                const combinedLen = buffer.length + data.length;
+                const endsWithCr = data[data.length - 1] === 0x0d;
+                const effectiveLen = combinedLen - (endsWithCr ? 1 : 0);
+                if (effectiveLen > MAX_LINE_BYTES) {
                     emitTooLarge();
                     buffer = Buffer.alloc(0);
                     discarding = true;
@@ -183,7 +191,19 @@ async function main(): Promise<void> {
     forceExit.unref();
 }
 
-main().catch(() => {
-    process.stderr.write('[luminila-mcp] error: fatal startup failure\n');
-    process.exit(1);
-});
+function isEntrypoint(): boolean {
+    const entry = process.argv[1];
+    if (!entry) return false;
+    const selfPath = path.resolve(fileURLToPath(import.meta.url));
+    const entryPath = path.resolve(entry);
+    return process.platform === 'win32'
+        ? selfPath.toLowerCase() === entryPath.toLowerCase()
+        : selfPath === entryPath;
+}
+
+if (isEntrypoint()) {
+    main().catch(() => {
+        process.stderr.write('[luminila-mcp] error: fatal startup failure\n');
+        process.exit(1);
+    });
+}

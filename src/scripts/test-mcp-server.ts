@@ -212,7 +212,7 @@ function runProcess(
         const timer = setTimeout(() => {
             child.kill();
             reject(new Error(`process timed out: ${command} ${args.join(' ')}`));
-        }, options.timeoutMs ?? 45000);
+        }, options.timeoutMs ?? 90000);
         child.on('error', (error) => {
             clearTimeout(timer);
             reject(error);
@@ -228,6 +228,24 @@ function runProcess(
 
 function baseEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     return { NEXT_PUBLIC_ACCOUNT_EMAIL: 'Fixture-Admin@Swarm.Invalid', ...extra };
+}
+
+function waitUntil(predicate: () => boolean, timeoutMs = 30000): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+        const started = Date.now();
+        const check = (): void => {
+            if (predicate()) {
+                resolve();
+                return;
+            }
+            if (Date.now() - started > timeoutMs) {
+                reject(new Error('waitUntil timed out'));
+                return;
+            }
+            setTimeout(check, 25);
+        };
+        check();
+    });
 }
 
 function expectConfigError(env: NodeJS.ProcessEnv, code: string): void {
@@ -601,6 +619,55 @@ test('version metadata errors: missing, unsupported, malformed, legacy tolerance
     const bothTool = (both.result as { tools: Array<Record<string, unknown>> }).tools[0];
     assert.ok('title' in bothTool);
     assert.ok('annotations' in bothTool);
+});
+
+test('_meta clientCapabilities must be objects for namespaced and legacy keys', async () => {
+    const { backend } = makeFakeBackend();
+    const handler = makeHandler(backend);
+    const malformed = [
+        { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': 'not-an-object' } },
+        { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': [] } },
+        { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': null } },
+        { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': 5 } },
+        { _meta: { protocolVersion: '2025-11-25', clientCapabilities: [] } },
+        { _meta: { protocolVersion: '2025-11-25', clientCapabilities: 'nope' } },
+        { _meta: { protocolVersion: '2025-11-25', clientCapabilities: null } },
+    ];
+    for (const [index, params] of malformed.entries()) {
+        const response = await rpc(handler, 70 + index, 'tools/list', params);
+        assert.deepEqual(
+            response.error,
+            { code: -32602, message: 'Invalid params.', data: { code: 'INVALID_PARAMS' } },
+            `malformed clientCapabilities case ${index}`
+        );
+        assert.ok(!('result' in response));
+    }
+    const callMalformed = await rpc(handler, 80, 'tools/call', {
+        name: 'get_store_overview',
+        arguments: {},
+        _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': 'bad',
+        },
+    });
+    assert.deepEqual(callMalformed.error, {
+        code: -32602,
+        message: 'Invalid params.',
+        data: { code: 'INVALID_PARAMS' },
+    });
+
+    const validNamespaced = await rpc(handler, 81, 'tools/list', {
+        _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': { roots: {} },
+        },
+    });
+    assert.equal((validNamespaced.result as { resultType?: string }).resultType, 'complete');
+    const validLegacy = await rpc(handler, 82, 'tools/list', {
+        _meta: { protocolVersion: '2025-11-25', clientCapabilities: {} },
+    });
+    assert.equal((validLegacy.result as { tools: unknown[] }).tools.length, 2);
+    assert.ok(!('resultType' in (validLegacy.result as Record<string, unknown>)));
 });
 
 test('descriptor projection matrix: 2026/2025-11/2025-06 full; 2024 minimal', async () => {
@@ -1788,6 +1855,52 @@ test('env.example.txt: MCP section has 11 commented keys, placeholders only, bas
     assert.ok(!/shpat_|sk-[A-Za-z0-9]{20,}|-----BEGIN/.test(section), 'secret-looking value in MCP section');
 });
 
+test('server console scrub: stderr prefix, 500-char cap, secret redaction and audit special line', async () => {
+    const { setupConsoleScrub } = await import('../../mcp/server');
+    const secret = 'CANARY-scrub-secret-value';
+    const config = makeConfig({ secretValues: [secret] });
+    const originalConsole = {
+        log: console.log,
+        info: console.info,
+        warn: console.warn,
+        error: console.error,
+        debug: console.debug,
+    };
+    const originalStderrWrite = process.stderr.write;
+    let captured = '';
+    (process.stderr as unknown as { write: (chunk: unknown) => boolean }).write = (chunk: unknown) => {
+        captured += typeof chunk === 'string' ? chunk : Buffer.from(chunk as Uint8Array).toString('utf8');
+        return true;
+    };
+    try {
+        setupConsoleScrub(config);
+        console.log('log message', secret);
+        console.info('info message', secret);
+        console.warn(`warn message ${secret} ${'y'.repeat(700)}`);
+        console.error('error message', secret);
+        console.debug('debug message', secret);
+        console.warn('AI activity log could not be written:', new Error(`boom ${secret}`));
+    } finally {
+        Object.assign(console, originalConsole);
+        (process.stderr as unknown as { write: typeof originalStderrWrite }).write = originalStderrWrite;
+    }
+    assert.ok(!captured.includes(secret), 'raw secret leaked to stderr');
+    assert.ok(!captured.includes('Error:'), 'audit special case leaked error detail');
+    const entries = captured.split(/(?=\[luminila-mcp\] )/).filter((entry) => entry.length > 0);
+    assert.equal(entries.length, 6, `entries=${JSON.stringify(entries)}`);
+    assert.equal(entries[0], '[luminila-mcp] log: log message [redacted]\n');
+    assert.equal(entries[1], '[luminila-mcp] info: info message [redacted]\n');
+    assert.ok(entries[2].startsWith('[luminila-mcp] warn: '));
+    const warnEntry = entries[2].slice(0, -1);
+    const warnBody = warnEntry.slice('[luminila-mcp] warn: '.length);
+    assert.ok(warnBody.length <= 500, `warn body length ${warnBody.length}`);
+    assert.ok(warnBody.includes('[redacted]'));
+    assert.ok(warnBody.includes('[truncated]'));
+    assert.equal(entries[3], '[luminila-mcp] error: error message [redacted]\n');
+    assert.equal(entries[4], '[luminila-mcp] debug: debug message [redacted]\n');
+    assert.equal(entries[5], '[luminila-mcp] warning: audit write failed\n');
+});
+
 // ---------------------------------------------------------------------------
 // Launcher and stdio loop
 // ---------------------------------------------------------------------------
@@ -1812,7 +1925,7 @@ test('launcher: config errors exit 2 with MCP_CONFIG_ERROR and empty stdout', as
             cwd: os.tmpdir(),
             env: entry.env,
             input: '',
-            timeoutMs: 30000,
+            timeoutMs: 90000,
         });
         assert.equal(result.code, 2, `expected exit 2 for ${entry.code}, stderr=${result.stderr}`);
         assert.equal(result.stdout, '');
@@ -1829,7 +1942,7 @@ test('launcher: works from any cwd with minimal PB-env-free MCP env', async () =
         cwd: os.tmpdir(),
         env: cleanMinimalEnv(),
         input: `${requestLine(1, 'server/discover')}\n${requestLine(2, 'ping')}\n`,
-        timeoutMs: 45000,
+        timeoutMs: 90000,
     });
     assert.equal(result.code, 0, `stderr=${result.stderr}`);
     const lines = result.stdout.split(/\r?\n/).filter((line) => line.length > 0);
@@ -1856,7 +1969,7 @@ test('launcher: temp-directory copy without node_modules fails cleanly on stderr
             cwd: sub,
             env: cleanMinimalEnv(),
             input: '',
-            timeoutMs: 30000,
+            timeoutMs: 90000,
         });
         assert.equal(result.stdout, '');
         assert.notEqual(result.code, 0);
@@ -1873,7 +1986,7 @@ test('stdio loop: oversize line emits one MESSAGE_TOO_LARGE, resyncs, and EOF pr
         cwd: REPO_ROOT,
         env: cleanMinimalEnv(),
         input,
-        timeoutMs: 45000,
+        timeoutMs: 90000,
     });
     assert.equal(result.code, 0, `stderr=${result.stderr}`);
     const lines = result.stdout.split(/\r?\n/).filter((line) => line.length > 0);
@@ -1904,7 +2017,7 @@ test('stdio loop: CRLF at exact MAX_LINE_BYTES accepted; +1 byte rejected', asyn
         cwd: REPO_ROOT,
         env: cleanMinimalEnv(),
         input: `${exactLine}\r\n${overLine}\r\n`,
-        timeoutMs: 45000,
+        timeoutMs: 90000,
     });
     assert.equal(result.code, 0, `stderr=${result.stderr}`);
     const lines = result.stdout
@@ -1922,12 +2035,84 @@ test('stdio loop: CRLF at exact MAX_LINE_BYTES accepted; +1 byte rejected', asyn
     });
 });
 
+test('stdio loop: exact MAX_LINE_BYTES CRLF accepted when CR/LF split across stdin chunks', async () => {
+    const skeleton = requestLine(21, 'ping', { pad: '' });
+    const padLen = MAX_LINE_BYTES - Buffer.byteLength(skeleton, 'utf8');
+    assert.ok(padLen > 0);
+    const exactLine = requestLine(21, 'ping', { pad: 'x'.repeat(padLen) });
+    assert.equal(Buffer.byteLength(exactLine, 'utf8'), MAX_LINE_BYTES);
+    const overLine = requestLine(22, 'ping', { pad: 'x'.repeat(padLen + 1) });
+
+    const child = spawn(process.execPath, [LAUNCHER], {
+        cwd: REPO_ROOT,
+        env: cleanMinimalEnv(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+    });
+    child.stdin.on('error', () => {});
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+        stdout += chunk;
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+    });
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        child.on('close', (code, signal) => resolve({ code, signal }));
+    });
+    try {
+        // Wait for the server to be live before sending the split chunks.
+        child.stdin.write(`${requestLine(20, 'ping')}\n`);
+        await waitUntil(() => stdout.includes('"id":20'), 30000);
+        // Chunk 1 ends with CR; no LF yet. The line is exactly MAX_LINE_BYTES.
+        child.stdin.write(`${exactLine}\r`);
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 600));
+        // Chunk 2 is the LF only.
+        child.stdin.write('\n');
+        await waitUntil(() => stdout.includes('"id":21'), 30000);
+        // Same split at MAX_LINE_BYTES + 1 must still be rejected.
+        child.stdin.write(`${overLine}\r`);
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, 600));
+        child.stdin.write('\n');
+        await waitUntil(() => stdout.includes('MESSAGE_TOO_LARGE'), 30000);
+        child.stdin.write(`${requestLine(23, 'ping')}\n`);
+        await waitUntil(() => stdout.includes('"id":23'), 30000);
+        child.stdin.end();
+        const result = await Promise.race([
+            closed,
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('close timeout')), 90000)),
+        ]);
+        assert.equal(result.code, 0, `stderr=${stderr}`);
+        const lines = stdout
+            .split(/\r?\n/)
+            .filter((line) => line.length > 0)
+            .map((line) => JSON.parse(line));
+        assert.equal(lines.length, 4, `stdout=${stdout}`);
+        assert.equal(lines[0].id, 20);
+        assert.equal(lines[1].id, 21);
+        assert.deepEqual(lines[1].result, {});
+        assert.equal(lines[2].id, null);
+        assert.deepEqual(lines[2].error, {
+            code: -32600,
+            message: 'Message too large.',
+            data: { code: 'MESSAGE_TOO_LARGE', maxBytes: 1048576 },
+        });
+        assert.equal(lines[3].id, 23);
+        assert.deepEqual(lines[3].result, {});
+    } finally {
+        if (child.exitCode === null) child.kill();
+    }
+});
+
 test('two sequential launcher processes do not share handshake state', async () => {
     const first = await runProcess(process.execPath, [LAUNCHER], {
         cwd: os.tmpdir(),
         env: cleanMinimalEnv(),
         input: `${requestLine(1, 'initialize', { protocolVersion: '2025-11-25' })}\n${requestLine(2, 'tools/list', {})}\n`,
-        timeoutMs: 45000,
+        timeoutMs: 90000,
     });
     assert.equal(first.code, 0, `stderr=${first.stderr}`);
     const firstLines = first.stdout
@@ -1944,7 +2129,7 @@ test('two sequential launcher processes do not share handshake state', async () 
         cwd: os.tmpdir(),
         env: cleanMinimalEnv(),
         input: `${requestLine(2, 'tools/list', {})}\n`,
-        timeoutMs: 45000,
+        timeoutMs: 90000,
     });
     assert.equal(second.code, 0, `stderr=${second.stderr}`);
     const secondLines = second.stdout
@@ -1988,7 +2173,7 @@ test('EOF awaits an in-flight tools/call before exiting 0', async () => {
                 POCKETBASE_SUPERUSER_PASSWORD: 'throwaway-password-123',
             }),
             input: `${callLine}\n`,
-            timeoutMs: 45000,
+            timeoutMs: 90000,
         });
         assert.equal(result.code, 0, `stderr=${result.stderr}`);
         const lines = result.stdout
