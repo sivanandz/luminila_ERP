@@ -224,19 +224,34 @@ export function createMcpHandler(deps: McpHandlerDeps): {
             ? (parsed.params as Record<string, unknown>)
             : {};
 
-        let meta: Record<string, unknown> | undefined;
+        let metaVersionPresent = false;
+        let metaVersionValue: unknown;
         if (Object.prototype.hasOwnProperty.call(params, '_meta')) {
             if (!isPlainObject(params._meta)) {
                 return respondError(id, invalidParamsError());
             }
-            meta = params._meta;
-            const capabilitiesInvalid =
-                (Object.prototype.hasOwnProperty.call(meta, META_CAPABILITIES_KEY) &&
-                    !isPlainObject(meta[META_CAPABILITIES_KEY])) ||
-                (Object.prototype.hasOwnProperty.call(meta, LEGACY_META_CAPABILITIES_KEY) &&
-                    !isPlainObject(meta[LEGACY_META_CAPABILITIES_KEY]));
-            if (capabilitiesInvalid) {
+            const meta = params._meta;
+            // Namespaced keys take precedence over the legacy plain names;
+            // the legacy key is active only when the namespaced one is absent.
+            if (Object.prototype.hasOwnProperty.call(meta, META_VERSION_KEY)) {
+                metaVersionPresent = true;
+                metaVersionValue = meta[META_VERSION_KEY];
+            } else if (Object.prototype.hasOwnProperty.call(meta, LEGACY_META_VERSION_KEY)) {
+                metaVersionPresent = true;
+                metaVersionValue = meta[LEGACY_META_VERSION_KEY];
+            }
+            if (metaVersionPresent && typeof metaVersionValue !== 'string') {
                 return respondError(id, invalidParamsError());
+            }
+            const hasNamespacedCapabilities = Object.prototype.hasOwnProperty.call(meta, META_CAPABILITIES_KEY);
+            if (hasNamespacedCapabilities) {
+                if (!isPlainObject(meta[META_CAPABILITIES_KEY])) {
+                    return respondError(id, invalidParamsError());
+                }
+            } else if (Object.prototype.hasOwnProperty.call(meta, LEGACY_META_CAPABILITIES_KEY)) {
+                if (!isPlainObject(meta[LEGACY_META_CAPABILITIES_KEY])) {
+                    return respondError(id, invalidParamsError());
+                }
             }
         }
 
@@ -281,33 +296,19 @@ export function createMcpHandler(deps: McpHandlerDeps): {
                 case 'tools/list':
                 case 'tools/call': {
                     let effective: EffectiveVersion;
-                    if (meta !== undefined) {
-                        let hasMetaVersion = false;
-                        let metaVersion: unknown;
-                        if (Object.prototype.hasOwnProperty.call(meta, META_VERSION_KEY)) {
-                            hasMetaVersion = true;
-                            metaVersion = meta[META_VERSION_KEY];
-                        } else if (Object.prototype.hasOwnProperty.call(meta, LEGACY_META_VERSION_KEY)) {
-                            hasMetaVersion = true;
-                            metaVersion = meta[LEGACY_META_VERSION_KEY];
+                    if (metaVersionPresent) {
+                        if (!isSupportedVersion(metaVersionValue)) {
+                            return respondError(id, unsupportedVersionError());
                         }
-                        if (hasMetaVersion) {
-                            if (!isSupportedVersion(metaVersion)) {
-                                return respondError(id, unsupportedVersionError());
-                            }
-                            effective = metaVersion;
-                        } else if (handshakeVersion !== null) {
-                            effective = handshakeVersion;
-                        } else {
-                            return respondError(id, missingVersionError());
-                        }
+                        effective = metaVersionValue;
                     } else if (handshakeVersion !== null) {
                         effective = handshakeVersion;
                     } else {
                         return respondError(id, missingVersionError());
                     }
-                    // Client capabilities were validated as objects above;
-                    // they are metadata only and never used for authorization.
+                    // Client capabilities were validated as objects above
+                    // (namespaced key active, legacy fallback); they are
+                    // metadata only and never used for authorization.
                     if (method === 'tools/list') {
                         let loaded: unknown;
                         try {

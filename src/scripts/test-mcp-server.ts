@@ -668,6 +668,129 @@ test('_meta clientCapabilities must be objects for namespaced and legacy keys', 
     });
     assert.equal((validLegacy.result as { tools: unknown[] }).tools.length, 2);
     assert.ok(!('resultType' in (validLegacy.result as Record<string, unknown>)));
+
+    // Namespaced key takes precedence: malformed legacy capabilities are
+    // ignored when the namespaced capabilities key is a valid object.
+    const bothCaps = await rpc(handler, 83, 'tools/list', {
+        _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': {},
+            clientCapabilities: 'BAD',
+        },
+    });
+    assert.equal((bothCaps.result as { resultType?: string }).resultType, 'complete');
+    assert.equal((bothCaps.result as { tools: unknown[] }).tools.length, 2);
+
+    // Namespaced malformed still wins over a valid legacy object.
+    const namespacedMalformedLegacyValid = await rpc(handler, 84, 'tools/list', {
+        _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': 'BAD',
+            clientCapabilities: {},
+        },
+    });
+    assert.deepEqual(namespacedMalformedLegacyValid.error, {
+        code: -32602,
+        message: 'Invalid params.',
+        data: { code: 'INVALID_PARAMS' },
+    });
+});
+
+test('_meta reserved protocolVersion must be a string for every method', async () => {
+    const { backend } = makeFakeBackend();
+    const handler = makeHandler(backend);
+    const invalidNamespaced = [
+        { _meta: { 'io.modelcontextprotocol/protocolVersion': 123 } },
+        { _meta: { 'io.modelcontextprotocol/protocolVersion': null } },
+        { _meta: { 'io.modelcontextprotocol/protocolVersion': [] } },
+        { _meta: { 'io.modelcontextprotocol/protocolVersion': {} } },
+        { _meta: { 'io.modelcontextprotocol/protocolVersion': true } },
+    ];
+    const methods = ['server/discover', 'ping', 'initialize', 'tools/list'];
+    for (const [caseIndex, params] of invalidNamespaced.entries()) {
+        for (const [methodIndex, method] of methods.entries()) {
+            const response = await rpc(handler, 100 + caseIndex * 10 + methodIndex, method, params);
+            assert.deepEqual(
+                response.error,
+                { code: -32602, message: 'Invalid params.', data: { code: 'INVALID_PARAMS' } },
+                `namespaced non-string on ${method} case ${caseIndex}`
+            );
+            assert.ok(!('result' in response));
+        }
+    }
+    const callResponse = await rpc(handler, 199, 'tools/call', {
+        name: 'get_store_overview',
+        arguments: {},
+        _meta: { 'io.modelcontextprotocol/protocolVersion': 123 },
+    });
+    assert.deepEqual(callResponse.error, {
+        code: -32602,
+        message: 'Invalid params.',
+        data: { code: 'INVALID_PARAMS' },
+    });
+
+    // Legacy-only non-string reserved version is rejected too.
+    for (const [index, method] of methods.entries()) {
+        const response = await rpc(handler, 200 + index, method, { _meta: { protocolVersion: 123 } });
+        assert.deepEqual(
+            response.error,
+            { code: -32602, message: 'Invalid params.', data: { code: 'INVALID_PARAMS' } },
+            `legacy non-string on ${method}`
+        );
+    }
+
+    // Namespaced precedence: valid namespaced string + malformed legacy version accepted.
+    const namespacedWins = await rpc(handler, 210, 'tools/list', {
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', protocolVersion: 123 },
+    });
+    assert.equal((namespacedWins.result as { resultType?: string }).resultType, 'complete');
+    assert.equal((namespacedWins.result as { tools: unknown[] }).tools.length, 2);
+
+    // Namespaced non-string wins over valid legacy string -> INVALID_PARAMS.
+    const namespacedBadWins = await rpc(handler, 211, 'tools/list', {
+        _meta: { 'io.modelcontextprotocol/protocolVersion': 123, protocolVersion: '2025-11-25' },
+    });
+    assert.deepEqual(namespacedBadWins.error, {
+        code: -32602,
+        message: 'Invalid params.',
+        data: { code: 'INVALID_PARAMS' },
+    });
+
+    // Valid string versions behave unchanged across methods.
+    const discover = await rpc(handler, 220, 'server/discover', {
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2025-11-25' },
+    });
+    assert.equal((discover.result as { protocolVersion?: string }).protocolVersion, '2026-07-28');
+    assert.equal((discover.result as { resultType?: string }).resultType, 'complete');
+    const ping = await rpc(handler, 221, 'ping', {
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2025-11-25' },
+    });
+    assert.deepEqual(ping.result, {});
+    const init = await rpc(handler, 222, 'initialize', {
+        protocolVersion: '2024-11-05',
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+    });
+    assert.equal((init.result as { protocolVersion?: string }).protocolVersion, '2024-11-05');
+    assert.ok(!('resultType' in (init.result as Record<string, unknown>)));
+    const listLegacy = await rpc(handler, 223, 'tools/list', {
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2025-11-25' },
+    });
+    assert.equal((listLegacy.result as { tools: unknown[] }).tools.length, 2);
+    assert.ok(!('resultType' in (listLegacy.result as Record<string, unknown>)));
+    const listUnsupported = await rpc(handler, 224, 'tools/list', {
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2099-01-01' },
+    });
+    assert.deepEqual(listUnsupported.error, {
+        code: -32602,
+        message: 'Unsupported protocol version.',
+        data: { code: 'UNSUPPORTED_PROTOCOL_VERSION', supportedVersions: [...SUPPORTED_VERSIONS] },
+    });
+    const listLegacyPlain = await rpc(handler, 225, 'tools/list', {
+        _meta: { protocolVersion: '2024-11-05' },
+    });
+    assert.ok(!('resultType' in (listLegacyPlain.result as Record<string, unknown>)));
+    const tool2024 = (listLegacyPlain.result as { tools: Array<Record<string, unknown>> }).tools[0];
+    assert.deepEqual(Object.keys(tool2024), ['name', 'description', 'inputSchema']);
 });
 
 test('descriptor projection matrix: 2026/2025-11/2025-06 full; 2024 minimal', async () => {
