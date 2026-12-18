@@ -30,8 +30,11 @@ import {
 import type { McpBackend, McpToolDescriptor, ToolCallOutcome } from '../../mcp/protocol';
 import {
     BACKEND_UNAVAILABLE_TEXT,
+    MAX_STRUCTURED_CONTENT_CHARS,
+    TOOL_FAILED_TEXT,
     createLuminilaBackend,
     listToolDescriptors,
+    sanitizeExecutionResult,
     selectVisibleTools,
     validateToolCall,
 } from '../../mcp/runtime';
@@ -1439,6 +1442,312 @@ test('backend: invalid authStore and client creation failure map to BACKEND_UNAV
     const outcome2 = await throwingBackend.callTool('get_store_overview', { days: 7 });
     assert.deepEqual(outcome2, { kind: 'result', text: BACKEND_UNAVAILABLE_TEXT, isError: true });
     assert.ok(!JSON.stringify(outcome2).includes('secret-host'));
+});
+
+// ---------------------------------------------------------------------------
+// Write gate, context binding, sanitization, redaction (A-s3)
+// ---------------------------------------------------------------------------
+
+function makeWriteHandlers(auditFails = false) {
+    const customers: Array<Record<string, unknown>> = [];
+    const orders: Array<{ id: string; order_number: string; internal_notes: string }> = [
+        { id: 'order1', order_number: 'SO-240001', internal_notes: '' },
+    ];
+    const logs: Array<Record<string, unknown>> = [];
+    const handlers: Record<string, CollectionHandler> = {
+        customers: (method, payload) => {
+            if (method === 'getList') return { items: customers.map((row) => ({ ...row })) };
+            if (method === 'create') {
+                const body = payload.body as Record<string, unknown>;
+                const record = { id: `cust${customers.length + 1}`, ...body };
+                customers.push(record);
+                return record;
+            }
+            throw new Error(`unexpected customers method ${method}`);
+        },
+        activity_logs: (method, payload) => {
+            if (method === 'create') {
+                if (auditFails) throw new Error('audit write failed CANARY-audit-secret');
+                logs.push(payload.body as Record<string, unknown>);
+                return { id: `log${logs.length + 1}` };
+            }
+            throw new Error(`unexpected activity_logs method ${method}`);
+        },
+        sales_orders: (method, payload) => {
+            if (method === 'getFirstListItem') {
+                const filter = String(payload.filter ?? '');
+                const match = orders.find((order) => filter.includes(order.order_number));
+                if (!match) {
+                    const error = new Error('not found') as Error & { status?: number };
+                    error.status = 404;
+                    throw error;
+                }
+                return { ...match };
+            }
+            if (method === 'update') {
+                const id = String(payload.id);
+                const target = orders.find((order) => order.id === id);
+                if (!target) throw new Error('missing order');
+                Object.assign(target, payload.body as Record<string, unknown>);
+                return { ...target };
+            }
+            if (method === 'getOne') {
+                const target = orders.find((order) => order.id === String(payload.id));
+                if (!target) throw new Error('missing order');
+                return { ...target };
+            }
+            throw new Error(`unexpected sales_orders method ${method}`);
+        },
+    };
+    return { handlers, customers, orders, logs };
+}
+
+test('write execution: create_customer runs once with bound context, dedupe and audit actor', async () => {
+    const { handlers, customers, logs } = makeWriteHandlers();
+    const { client, calls } = makeFakeTenantClient(handlers);
+    const backend = createLuminilaBackend(
+        makeConfig({ profile: 'operator', writesEnabled: true, actor: 'mcp-verifier', secretValues: ['CANARY-secret'] }),
+        { createClient: async () => client, env: {} }
+    );
+
+    const outcome = await backend.callTool('create_customer', {
+        name: 'SWARM-MCP-Write',
+        phone: '+919999900002',
+        confirm: true,
+    });
+    assert.equal(outcome.kind, 'result');
+    if (outcome.kind !== 'result') return;
+    assert.equal(outcome.isError, false);
+    const data = outcome.structured?.data as Record<string, unknown>;
+    assert.equal(data.created, true);
+    assert.equal(data.auditLogged, true);
+    assert.ok(!('auditError' in data));
+    assert.equal(customers.length, 1);
+    assert.equal(customers[0].name, 'SWARM-MCP-Write');
+    assert.equal(customers[0].phone, '+919999900002');
+    assert.equal(customers[0].account_email, 'fixture-admin@swarm.invalid');
+    assert.equal(customers[0].source, 'ai_assistant');
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].action, 'create');
+    assert.equal(logs[0].entity_type, 'customer');
+    assert.equal(logs[0].account_email, 'fixture-admin@swarm.invalid');
+    assert.equal(logs[0].user_name, 'mcp-verifier');
+    assert.equal(logs[0].user_id, '');
+    assert.ok(String(logs[0].description).includes('SWARM-MCP-Write'));
+    assert.ok((logs[0].metadata as Record<string, unknown>).new_values);
+    const customerLookups = calls.filter((call) => call.collection === 'customers' && call.method === 'getList');
+    assert.ok(customerLookups.length >= 2);
+    for (const call of customerLookups) {
+        assert.ok(String(call.payload.filter).includes('account_email="fixture-admin@swarm.invalid"'));
+    }
+
+    // Repeat same phone: dedupe returns existing row without a second write.
+    const second = await backend.callTool('create_customer', {
+        name: 'SWARM-MCP-Write',
+        phone: '+919999900002',
+        confirm: true,
+    });
+    assert.equal(second.kind, 'result');
+    if (second.kind === 'result') {
+        const dedupe = second.structured?.data as Record<string, unknown>;
+        assert.equal(dedupe.created, false);
+        assert.equal(customers.length, 1);
+    }
+    assert.equal(logs.length, 1);
+});
+
+test('write execution: add_order_note stamps sessionEmail actor and userId empty; no-confirm is rejected', async () => {
+    const { handlers, orders, logs } = makeWriteHandlers();
+    const { client } = makeFakeTenantClient(handlers);
+    const backend = createLuminilaBackend(
+        makeConfig({ profile: 'operator', writesEnabled: true, actor: 'mcp-verifier' }),
+        { createClient: async () => client, env: {} }
+    );
+
+    const rejected = await backend.callTool('add_order_note', { orderNumber: 'SO-240001', note: 'blocked' });
+    assert.equal(rejected.kind, 'rpc-error');
+    if (rejected.kind === 'rpc-error') assert.equal(rejected.error.data.code, 'CONFIRM_REQUIRED');
+    assert.equal(orders[0].internal_notes, '');
+    assert.equal(logs.length, 0);
+
+    const outcome = await backend.callTool('add_order_note', {
+        orderNumber: 'SO-240001',
+        note: 'SWARM-MCP note',
+        confirm: true,
+    });
+    assert.equal(outcome.kind, 'result');
+    if (outcome.kind !== 'result') return;
+    assert.equal(outcome.isError, false);
+    const data = outcome.structured?.data as Record<string, unknown>;
+    assert.equal(data.updated, true);
+    assert.equal(data.orderId, 'order1');
+    assert.ok(orders[0].internal_notes.includes('mcp-verifier via AI assistant'));
+    assert.ok(orders[0].internal_notes.includes('SWARM-MCP note'));
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].action, 'update');
+    assert.equal(logs[0].entity_type, 'order');
+    assert.equal(logs[0].user_id, '');
+    assert.equal(logs[0].user_name, 'mcp-verifier');
+    assert.equal(logs[0].account_email, 'fixture-admin@swarm.invalid');
+    assert.ok(String(logs[0].description).includes('SO-240001'));
+});
+
+test('audit failure: auditError is dropped, auditLogged false kept, secret canary redacted', async () => {
+    const { handlers, customers } = makeWriteHandlers(true);
+    const { client } = makeFakeTenantClient(handlers);
+    const backend = createLuminilaBackend(
+        makeConfig({
+            profile: 'operator',
+            writesEnabled: true,
+            actor: 'mcp-verifier',
+            secretValues: ['CANARY-audit-secret'],
+        }),
+        { createClient: async () => client, env: {} }
+    );
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    let outcome: ToolCallOutcome;
+    try {
+        outcome = await backend.callTool('create_customer', {
+            name: 'SWARM-MCP-Audit',
+            phone: '+919999900003',
+            confirm: true,
+        });
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.equal(outcome.kind, 'result');
+    if (outcome.kind !== 'result') return;
+    assert.equal(outcome.isError, false);
+    const data = outcome.structured?.data as Record<string, unknown>;
+    assert.equal(data.created, true);
+    assert.equal(data.auditLogged, false);
+    assert.ok(!('auditError' in data));
+    assert.ok(customers.length === 1);
+    assert.ok(outcome.text.includes('WARNING'));
+    const serialized = JSON.stringify(outcome);
+    assert.ok(!serialized.includes('CANARY-audit-secret'));
+    assert.ok(!serialized.includes('auditError'));
+});
+
+test('sanitizeExecutionResult: redaction, auditError drop, non-finite/undefined/BigInt handling', () => {
+    const result = sanitizeExecutionResult(
+        {
+            summary: 'hello CANARY-secret',
+            data: {
+                auditLogged: false,
+                auditError: 'boom CANARY-secret',
+                nested: { token: 'CANARY-secret', list: ['ok CANARY-secret', 42] },
+                inf: Infinity,
+                nan: NaN,
+                negInf: -Infinity,
+                missing: undefined,
+                big: 10n,
+                fn: () => {},
+                sym: Symbol('x'),
+                arr: [Infinity, undefined, 5n, 'CANARY-secret'],
+            },
+        },
+        ['CANARY-secret']
+    );
+    assert.equal(result.isError, false);
+    assert.equal(result.text, 'hello [redacted]');
+    assert.equal(result.structured?.summary, 'hello [redacted]');
+    assert.deepEqual(result.structured?.data, {
+        auditLogged: false,
+        nested: { token: '[redacted]', list: ['ok [redacted]', 42] },
+        inf: null,
+        nan: null,
+        negInf: null,
+        arr: [null, null, null, '[redacted]'],
+    });
+    assert.ok(!JSON.stringify(result).includes('CANARY-secret'));
+    assert.ok(!JSON.stringify(result).includes('auditError'));
+
+    const noData = sanitizeExecutionResult({ summary: 'only summary' }, []);
+    assert.deepEqual(noData, { text: 'only summary', isError: false });
+    assert.ok(!('structured' in noData));
+});
+
+test('sanitizeExecutionResult: summary cap, 60k structured cap, circular failure', () => {
+    const longSummary = sanitizeExecutionResult({ summary: 's'.repeat(13000), data: { ok: true } }, []);
+    assert.ok(longSummary.text.length <= 12000);
+    assert.ok((longSummary.structured?.summary ?? '').length <= 12000);
+    assert.equal(longSummary.isError, false);
+
+    const under = sanitizeExecutionResult({ summary: 'fits', data: { blob: 'x'.repeat(50000) } }, []);
+    assert.ok(under.structured);
+    assert.equal(under.isError, false);
+    assert.ok(JSON.stringify(under.structured).length <= MAX_STRUCTURED_CONTENT_CHARS);
+
+    const over = sanitizeExecutionResult({ summary: 'huge', data: { blob: 'x'.repeat(70000) } }, []);
+    assert.equal(over.isError, false);
+    assert.equal(over.structured, undefined);
+    assert.equal(over.text, 'huge [structured data omitted: too large]');
+    assert.ok(over.text.length <= 12000);
+
+    const circular: Record<string, unknown> = { a: 1 };
+    circular.self = circular;
+    const failed = sanitizeExecutionResult({ summary: 'circular', data: circular }, []);
+    assert.deepEqual(failed, { text: TOOL_FAILED_TEXT, isError: true });
+    assert.equal(TOOL_FAILED_TEXT, 'Tool execution failed.');
+});
+
+test('backend handler failure maps to Tool execution failed and server stays alive', async () => {
+    const { client } = makeFakeTenantClient({
+        sales: () => {
+            throw new Error('db down at secret-host account_email="x"');
+        },
+    });
+    const backend = createLuminilaBackend(makeConfig({ secretValues: ['CANARY-secret'] }), {
+        createClient: async () => client,
+        env: {},
+    });
+    const outcome = await backend.callTool('get_store_overview', { days: 7 });
+    assert.deepEqual(outcome, { kind: 'result', text: TOOL_FAILED_TEXT, isError: true });
+
+    const handler = makeHandler(backend);
+    const rpcOutcome = await rpc(handler, 1, 'tools/call', {
+        name: 'get_store_overview',
+        arguments: { days: 7 },
+        ...META_2026,
+    });
+    assert.deepEqual(rpcOutcome.result, {
+        content: [{ type: 'text', text: 'Tool execution failed.' }],
+        isError: true,
+        resultType: 'complete',
+    });
+    assert.ok(!JSON.stringify(rpcOutcome).includes('secret-host'));
+    assert.deepEqual((await rpc(handler, 2, 'ping')).result, {});
+});
+
+test('write execution through handler projects 2026 result shape with confirm', async () => {
+    const { handlers } = makeWriteHandlers();
+    const { client } = makeFakeTenantClient(handlers);
+    const backend = createLuminilaBackend(
+        makeConfig({ profile: 'operator', writesEnabled: true, actor: 'mcp-verifier' }),
+        { createClient: async () => client, env: {} }
+    );
+    const handler = makeHandler(backend);
+    const response = await rpc(handler, 7, 'tools/call', {
+        name: 'create_customer',
+        arguments: { name: 'SWARM-MCP-Handler', phone: '+919999900004', confirm: true },
+        ...META_2026,
+    });
+    const result = response.result as Record<string, unknown>;
+    assert.equal(result.isError, false);
+    assert.equal(result.resultType, 'complete');
+    assert.equal((result.structuredContent as { data: Record<string, unknown> }).data.created, true);
+    const missingConfirm = await rpc(handler, 8, 'tools/call', {
+        name: 'create_customer',
+        arguments: { name: 'SWARM-MCP-Handler', phone: '+919999900005' },
+        ...META_2026,
+    });
+    assert.deepEqual(missingConfirm.error, {
+        code: -32602,
+        message: 'Write tools require confirm: true.',
+        data: { code: 'CONFIRM_REQUIRED' },
+    });
 });
 
 // ---------------------------------------------------------------------------
