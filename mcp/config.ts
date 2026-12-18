@@ -51,7 +51,7 @@ function resolveAccountEmail(env: NodeJS.ProcessEnv): string {
 function assertSingleTenantMode(env: NodeJS.ProcessEnv): void {
     for (const key of ['TENANT_MODE', 'NEXT_PUBLIC_TENANT_MODE'] as const) {
         const raw = readEnv(env[key]);
-        if (raw && raw.toLowerCase() === 'multi') {
+        if (raw !== undefined && raw.toLowerCase() !== 'single') {
             throw new McpConfigError('MULTI_ACCOUNT_UNSUPPORTED');
         }
     }

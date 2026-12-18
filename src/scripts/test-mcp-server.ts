@@ -12,9 +12,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { z } from 'zod';
 
 import { McpConfigError, resolveMcpConfig } from '../../mcp/config';
 import type { McpConfig } from '../../mcp/config';
@@ -25,6 +28,15 @@ import {
     SUPPORTED_VERSIONS,
 } from '../../mcp/protocol';
 import type { McpBackend, McpToolDescriptor, ToolCallOutcome } from '../../mcp/protocol';
+import {
+    BACKEND_UNAVAILABLE_TEXT,
+    createLuminilaBackend,
+    listToolDescriptors,
+    selectVisibleTools,
+    validateToolCall,
+} from '../../mcp/runtime';
+import { getHarnessProfile } from '../lib/ai/harness';
+import { findTool, toolsForProfile } from '../lib/ai/tools/registry';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const LAUNCHER = path.join(REPO_ROOT, 'mcp', 'launcher.mjs');
@@ -290,8 +302,13 @@ test('config: fail-closed error codes', () => {
     }
     expectConfigError(baseEnv({ TENANT_MODE: 'multi' }), 'MULTI_ACCOUNT_UNSUPPORTED');
     expectConfigError(baseEnv({ NEXT_PUBLIC_TENANT_MODE: 'MULTI' }), 'MULTI_ACCOUNT_UNSUPPORTED');
-    // Both single is allowed.
-    assert.equal(resolveMcpConfig(baseEnv({ TENANT_MODE: 'single', NEXT_PUBLIC_TENANT_MODE: 'single' })).profile, 'analyst');
+    expectConfigError(baseEnv({ TENANT_MODE: 'multitenant' }), 'MULTI_ACCOUNT_UNSUPPORTED');
+    expectConfigError(baseEnv({ NEXT_PUBLIC_TENANT_MODE: 'on' }), 'MULTI_ACCOUNT_UNSUPPORTED');
+    // Both single (case/trim tolerated) is allowed.
+    assert.equal(
+        resolveMcpConfig(baseEnv({ TENANT_MODE: ' single ', NEXT_PUBLIC_TENANT_MODE: 'SINGLE' })).profile,
+        'analyst'
+    );
 });
 
 test('config: secret collection masks only matching keys of length >= 4', () => {
@@ -889,6 +906,542 @@ test('interleaved requests may complete out of order', async () => {
 });
 
 // ---------------------------------------------------------------------------
+// Catalog, schemas, validation, read dispatch (A-s2)
+// ---------------------------------------------------------------------------
+
+function makeConfig(overrides: Partial<McpConfig> = {}): McpConfig {
+    return {
+        profile: 'analyst',
+        writesEnabled: false,
+        accountEmail: 'fixture-admin@swarm.invalid',
+        actor: 'mcp-client',
+        timeoutMs: 15000,
+        secretValues: [],
+        ...overrides,
+    };
+}
+
+type CollectionHandler = (method: string, payload: Record<string, unknown>) => unknown | Promise<unknown>;
+
+function makeFakeTenantClient(
+    handlers: Record<string, CollectionHandler> = {},
+    isValid = true
+): {
+    client: {
+        authStore: { isValid: boolean };
+        collection: (...args: unknown[]) => unknown;
+    };
+    calls: Array<{ collection: string; method: string; payload: Record<string, unknown> }>;
+} {
+    const calls: Array<{ collection: string; method: string; payload: Record<string, unknown> }> = [];
+    const client = {
+        authStore: { isValid },
+        collection: (collectionName: string) => ({
+            getList: async (page: unknown, limit: unknown, options: Record<string, unknown> = {}) => {
+                const payload = { ...options, page, limit };
+                calls.push({ collection: collectionName, method: 'getList', payload });
+                const handler = handlers[collectionName];
+                if (!handler) return { items: [] };
+                return handler('getList', payload);
+            },
+            getFirstListItem: async (filter: string, options: Record<string, unknown> = {}) => {
+                const payload = { ...options, filter };
+                calls.push({ collection: collectionName, method: 'getFirstListItem', payload });
+                const handler = handlers[collectionName];
+                if (!handler) {
+                    const error = new Error('not found') as Error & { status?: number };
+                    error.status = 404;
+                    throw error;
+                }
+                return handler('getFirstListItem', payload);
+            },
+            create: async (body: unknown) => {
+                const payload = { body };
+                calls.push({ collection: collectionName, method: 'create', payload });
+                const handler = handlers[collectionName];
+                if (!handler) throw new Error(`no create handler for ${collectionName}`);
+                return handler('create', payload);
+            },
+            update: async (id: string, body: unknown) => {
+                const payload = { id, body };
+                calls.push({ collection: collectionName, method: 'update', payload });
+                const handler = handlers[collectionName];
+                if (!handler) throw new Error(`no update handler for ${collectionName}`);
+                return handler('update', payload);
+            },
+            getOne: async (id: string, options: Record<string, unknown> = {}) => {
+                const payload = { ...options, id };
+                calls.push({ collection: collectionName, method: 'getOne', payload });
+                const handler = handlers[collectionName];
+                if (!handler) throw new Error(`no getOne handler for ${collectionName}`);
+                return handler('getOne', payload);
+            },
+        }),
+    };
+    return { client, calls };
+}
+
+function expectToolError(
+    result: ReturnType<typeof validateToolCall>,
+    code: string,
+    message: string,
+    extra: Record<string, unknown> = {}
+): void {
+    assert.equal(result.ok, false, `expected rejection ${code}`);
+    if (result.ok) return;
+    assert.deepEqual(result.error, { code: -32602, message, data: { code, ...extra } });
+}
+
+test('catalog: four visibility states preserve registry order', () => {
+    const expectedRead = toolsForProfile(getHarnessProfile('operator'))
+        .filter((tool) => tool.kind === 'read')
+        .map((tool) => tool.name);
+    assert.deepEqual(expectedRead, [
+        'get_store_overview',
+        'search_products',
+        'get_low_stock',
+        'search_customers',
+        'list_orders',
+        'get_order',
+        'list_invoices',
+        'get_sales_report',
+        'get_expenses_summary',
+        'get_record_details',
+    ]);
+
+    for (const [profile, writesEnabled, expectedCount] of [
+        ['analyst', false, 10],
+        ['analyst', true, 10],
+        ['operator', false, 10],
+        ['operator', true, 12],
+    ] as Array<['analyst' | 'operator', boolean, number]>) {
+        const visible = selectVisibleTools(profile, writesEnabled).map((tool) => tool.name);
+        const descriptors = listToolDescriptors(profile, writesEnabled).map((tool) => tool.name);
+        assert.equal(visible.length, expectedCount);
+        assert.deepEqual(descriptors, visible);
+        if (expectedCount === 10) {
+            assert.deepEqual(visible, expectedRead);
+            assert.ok(!visible.includes('create_customer'));
+            assert.ok(!visible.includes('add_order_note'));
+        } else {
+            assert.deepEqual(visible, [...expectedRead, 'create_customer', 'add_order_note']);
+        }
+    }
+});
+
+test('catalog descriptors: JSON Schema 2020-12, confirm injection, annotations, no mutation', () => {
+    const createCustomer = findTool('create_customer');
+    assert.ok(createCustomer);
+    const before = JSON.stringify(z.toJSONSchema(createCustomer!.input));
+    const descriptors = listToolDescriptors('operator', true);
+    assert.equal(descriptors.length, 12);
+
+    for (const descriptor of descriptors) {
+        const tool = findTool(descriptor.name);
+        assert.ok(tool, `registry tool ${descriptor.name}`);
+        const schema = descriptor.inputSchema as {
+            $schema?: string;
+            type?: string;
+            additionalProperties?: boolean;
+            properties?: Record<string, unknown>;
+            required?: unknown[];
+        };
+        assert.equal(schema.$schema, 'https://json-schema.org/draft/2020-12/schema');
+        assert.equal(schema.type, 'object');
+        assert.equal(schema.additionalProperties, false);
+        const schemaText = JSON.stringify(schema);
+        assert.ok(schemaText.length < 20000, `${descriptor.name} schema too large`);
+        assert.ok(!schemaText.includes('http://'), `${descriptor.name} has http $ref`);
+        const base = z.toJSONSchema(tool!.input) as { required?: string[] };
+        const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+        const baseRequired = Array.isArray(base.required) ? base.required : [];
+        const confirmProperty = schema.properties?.confirm;
+        if (tool!.kind === 'write') {
+            assert.deepEqual(confirmProperty, {
+                type: 'boolean',
+                const: true,
+                description: 'Must be true to confirm this write.',
+            });
+            assert.ok(required.includes('confirm'));
+            assert.deepEqual(
+                required.filter((key) => key !== 'confirm'),
+                baseRequired
+            );
+        } else {
+            assert.equal(confirmProperty, undefined);
+            assert.deepEqual(required, baseRequired);
+        }
+        assert.deepEqual(descriptor.annotations, {
+            title: tool!.title,
+            readOnlyHint: tool!.kind === 'read',
+            destructiveHint: false,
+            idempotentHint: tool!.kind === 'read' ? true : tool!.name === 'create_customer',
+            openWorldHint: false,
+        });
+    }
+
+    assert.equal(JSON.stringify(z.toJSONSchema(createCustomer!.input)), before);
+    assert.equal(createCustomer!.input.safeParse({ name: 'Ann', phone: '+919999900002' }).success, true);
+
+    const first = listToolDescriptors('operator', true).find((d) => d.name === 'create_customer');
+    const second = listToolDescriptors('operator', true).find((d) => d.name === 'create_customer');
+    assert.notEqual(first?.inputSchema, second?.inputSchema);
+    (first!.inputSchema.properties as Record<string, unknown>).confirm = 'mutated';
+    const third = listToolDescriptors('operator', true).find((d) => d.name === 'create_customer');
+    assert.deepEqual((third!.inputSchema.properties as Record<string, unknown>).confirm, {
+        type: 'boolean',
+        const: true,
+        description: 'Must be true to confirm this write.',
+    });
+});
+
+test('catalog projection through handler: 2026 full + resultType, 2024 minimal', async () => {
+    const descriptors = listToolDescriptors('operator', true);
+    const backend: McpBackend = {
+        listTools: () => descriptors,
+        callTool: async () => ({ kind: 'result', text: 'ok', isError: false }),
+    };
+    const h2024 = makeHandler(backend);
+    const r2024 = await rpc(h2024, 1, 'tools/list', metaFor('2024-11-05'));
+    const result2024 = r2024.result as { tools: Array<Record<string, unknown>>; resultType?: string };
+    assert.equal(result2024.tools.length, 12);
+    for (const tool of result2024.tools) {
+        assert.deepEqual(Object.keys(tool), ['name', 'description', 'inputSchema']);
+    }
+    assert.ok(!('resultType' in result2024));
+
+    const h2026 = makeHandler(backend);
+    const r2026 = await rpc(h2026, 2, 'tools/list', META_2026);
+    const result2026 = r2026.result as { tools: Array<Record<string, unknown>>; resultType?: string };
+    assert.equal(result2026.resultType, 'complete');
+    for (const tool of result2026.tools) {
+        assert.deepEqual(Object.keys(tool), ['name', 'title', 'description', 'inputSchema', 'annotations']);
+    }
+    const createCustomer = result2026.tools.find((tool) => tool.name === 'create_customer');
+    assert.ok(createCustomer);
+    const schema = createCustomer!.inputSchema as { required?: string[] };
+    assert.ok((schema.required ?? []).includes('confirm'));
+});
+
+test('validateToolCall: name, visibility, args object and unknown fields', () => {
+    const analyst = makeConfig();
+    const analystWrites = makeConfig({ profile: 'analyst', writesEnabled: true });
+    const operatorWritesOff = makeConfig({ profile: 'operator', writesEnabled: false });
+    const operatorWritesOn = makeConfig({ profile: 'operator', writesEnabled: true });
+
+    for (const badName of [undefined, null, '', 123, {}, []]) {
+        expectToolError(validateToolCall(badName, {}, analyst), 'INVALID_TOOL_NAME', 'Invalid params.');
+    }
+    expectToolError(validateToolCall('not_a_tool', {}, analyst), 'TOOL_NOT_AVAILABLE', 'Tool is not available.');
+    for (const config of [analystWrites, operatorWritesOff]) {
+        expectToolError(
+            validateToolCall('create_customer', { name: 'Ann', phone: '+919999900002', confirm: true }, config),
+            'TOOL_NOT_AVAILABLE',
+            'Tool is not available.'
+        );
+    }
+    for (const badArgs of [null, [], 'x', 5, true]) {
+        expectToolError(validateToolCall('get_store_overview', badArgs, analyst), 'INVALID_PARAMS', 'Invalid params.');
+    }
+    expectToolError(
+        validateToolCall('get_store_overview', { days: 7, foo: 1 }, analyst),
+        'UNKNOWN_ARGUMENT',
+        'Invalid arguments.',
+        { field: 'foo' }
+    );
+    expectToolError(
+        validateToolCall('get_store_overview', { days: 7, confirm: true }, analyst),
+        'UNKNOWN_ARGUMENT',
+        'Invalid arguments.',
+        { field: 'confirm' }
+    );
+    expectToolError(
+        validateToolCall(
+            'create_customer',
+            { name: 'Ann', phone: '+919999900002', extra: 1, confirm: true },
+            operatorWritesOn
+        ),
+        'UNKNOWN_ARGUMENT',
+        'Invalid arguments.',
+        { field: 'extra' }
+    );
+
+    const defaultArgs = validateToolCall('get_store_overview', undefined, analyst);
+    assert.equal(defaultArgs.ok, true);
+    if (defaultArgs.ok) assert.deepEqual(defaultArgs.cleanArgs, {});
+    const readOk = validateToolCall('get_store_overview', { days: 7 }, analyst);
+    assert.equal(readOk.ok, true);
+    if (readOk.ok) {
+        assert.equal(readOk.toolName, 'get_store_overview');
+        assert.deepEqual(readOk.cleanArgs, { days: 7 });
+    }
+});
+
+test('validateToolCall: write confirm gate, stripping, size cap and zod issues', () => {
+    const analyst = makeConfig();
+    const operatorWritesOn = makeConfig({ profile: 'operator', writesEnabled: true });
+    const baseWrite = { name: 'Ann', phone: '+919999900002' };
+
+    // Unknown field is reported before the confirm gate.
+    expectToolError(
+        validateToolCall('create_customer', { ...baseWrite, extra: 1 }, operatorWritesOn),
+        'UNKNOWN_ARGUMENT',
+        'Invalid arguments.',
+        { field: 'extra' }
+    );
+    // Missing/false/non-boolean-true confirm -> CONFIRM_REQUIRED.
+    for (const [label, args] of [
+        ['missing', baseWrite],
+        ['false', { ...baseWrite, confirm: false }],
+        ['string', { ...baseWrite, confirm: 'true' }],
+        ['number', { ...baseWrite, confirm: 1 }],
+        ['null', { ...baseWrite, confirm: null }],
+    ] as Array<[string, Record<string, unknown>]>) {
+        void label;
+        expectToolError(
+            validateToolCall('create_customer', args, operatorWritesOn),
+            'CONFIRM_REQUIRED',
+            'Write tools require confirm: true.'
+        );
+    }
+    const valid = validateToolCall('create_customer', { ...baseWrite, confirm: true }, operatorWritesOn);
+    assert.equal(valid.ok, true);
+    if (valid.ok) {
+        assert.equal(valid.toolName, 'create_customer');
+        assert.deepEqual(valid.cleanArgs, baseWrite);
+        assert.ok(!('confirm' in valid.cleanArgs));
+    }
+    const noteValid = validateToolCall(
+        'add_order_note',
+        { orderNumber: 'SO-1', note: 'note', confirm: true },
+        operatorWritesOn
+    );
+    assert.equal(noteValid.ok, true);
+    if (noteValid.ok) assert.deepEqual(noteValid.cleanArgs, { orderNumber: 'SO-1', note: 'note' });
+
+    // Size cap applies to cleaned args (confirm stripped first).
+    const oversized = validateToolCall('search_products', { query: 'x'.repeat(20050) }, analyst);
+    expectToolError(oversized, 'ARGUMENTS_TOO_LARGE', 'Tool arguments are too large.', { maxChars: 20000 });
+
+    const skeletonLength = JSON.stringify({ name: '', phone: '+919999900002' }).length;
+    const pad = 19990 - skeletonLength;
+    const longName = 'a'.repeat(pad);
+    const cleanLength = JSON.stringify({ name: longName, phone: '+919999900002' }).length;
+    const withConfirmLength = JSON.stringify({ name: longName, phone: '+919999900002', confirm: true }).length;
+    assert.ok(cleanLength <= 20000);
+    assert.ok(withConfirmLength > 20000);
+    const confirmStripped = validateToolCall(
+        'create_customer',
+        { name: longName, phone: '+919999900002', confirm: true },
+        operatorWritesOn
+    );
+    assert.equal(confirmStripped.ok, false);
+    if (!confirmStripped.ok) assert.equal(confirmStripped.error.data.code, 'INVALID_ARGUMENTS');
+
+    // Zod validation failure: <= 5 issues, path + message, no raw values.
+    const invalid = validateToolCall('search_products', { query: { secret: 'CANARY-raw-value' } }, analyst);
+    assert.equal(invalid.ok, false);
+    if (!invalid.ok) {
+        assert.equal(invalid.error.code, -32602);
+        assert.equal(invalid.error.message, 'Invalid arguments.');
+        assert.equal(invalid.error.data.code, 'INVALID_ARGUMENTS');
+        const issues = invalid.error.data.issues as Array<{ path: string; message: string }>;
+        assert.ok(Array.isArray(issues));
+        assert.equal(issues.length, 1);
+        assert.equal(issues[0].path, 'query');
+        assert.ok(typeof issues[0].message === 'string' && issues[0].message.length > 0);
+        assert.ok(!JSON.stringify(invalid.error).includes('CANARY-raw-value'));
+    }
+    const manyInvalid = validateToolCall(
+        'create_customer',
+        { name: 1, phone: 2, email: 3, city: 4, customerType: 'bad', confirm: true },
+        operatorWritesOn
+    );
+    assert.equal(manyInvalid.ok, false);
+    if (!manyInvalid.ok) {
+        assert.equal(manyInvalid.error.code, -32602);
+        assert.equal(manyInvalid.error.message, 'Invalid arguments.');
+        assert.equal(manyInvalid.error.data.code, 'INVALID_ARGUMENTS');
+        const issues = manyInvalid.error.data.issues as Array<{ path: string; message: string }>;
+        assert.ok(issues.length >= 1 && issues.length <= 5);
+        for (const issue of issues) {
+            assert.equal(typeof issue.path, 'string');
+            assert.equal(typeof issue.message, 'string');
+        }
+    }
+});
+
+test('validate rejection matrix never reaches client or tool executor', async () => {
+    const { client, calls } = makeFakeTenantClient({});
+    let createCalls = 0;
+    const deps = {
+        createClient: async () => {
+            createCalls += 1;
+            return client;
+        },
+        env: {},
+    };
+    const analystWrites = createLuminilaBackend(makeConfig({ profile: 'analyst', writesEnabled: true }), deps);
+    const operatorWritesOff = createLuminilaBackend(makeConfig({ profile: 'operator', writesEnabled: false }), deps);
+    const operatorWritesOn = createLuminilaBackend(makeConfig({ profile: 'operator', writesEnabled: true }), deps);
+
+    const cases: Array<[McpBackend, unknown, unknown, string]> = [
+        [analystWrites, 'create_customer', { name: 'Ann', phone: '+919999900002', confirm: true }, 'TOOL_NOT_AVAILABLE'],
+        [operatorWritesOff, 'create_customer', { name: 'Ann', phone: '+919999900002', confirm: true }, 'TOOL_NOT_AVAILABLE'],
+        [operatorWritesOn, 'create_customer', { name: 'Ann', phone: '+919999900002' }, 'CONFIRM_REQUIRED'],
+        [operatorWritesOn, 'create_customer', { name: 'Ann', phone: '+919999900002', confirm: false }, 'CONFIRM_REQUIRED'],
+        [operatorWritesOn, 'create_customer', { name: 'Ann', phone: '+919999900002', confirm: 'true' }, 'CONFIRM_REQUIRED'],
+        [operatorWritesOn, 'create_customer', { name: 'Ann', phone: '+919999900002', confirm: 1 }, 'CONFIRM_REQUIRED'],
+        [operatorWritesOn, 'create_customer', { name: 'Ann', phone: '+919999900002', confirm: true, extra: 1 }, 'UNKNOWN_ARGUMENT'],
+        [operatorWritesOn, 'get_store_overview', { days: 7, confirm: true }, 'UNKNOWN_ARGUMENT'],
+        [operatorWritesOn, 'search_products', { query: 'x'.repeat(20050) }, 'ARGUMENTS_TOO_LARGE'],
+        [operatorWritesOn, 'search_products', { query: 42 }, 'INVALID_ARGUMENTS'],
+        [operatorWritesOn, 'missing_tool', {}, 'TOOL_NOT_AVAILABLE'],
+        [operatorWritesOn, undefined, {}, 'INVALID_TOOL_NAME'],
+    ];
+
+    for (const [backend, name, args, code] of cases) {
+        const outcome = await backend.callTool(name, args);
+        assert.equal(outcome.kind, 'rpc-error', `expected rpc-error ${code}`);
+        if (outcome.kind === 'rpc-error') assert.equal(outcome.error.data.code, code);
+    }
+    assert.equal(createCalls, 0);
+    assert.equal(calls.length, 0);
+});
+
+test('backend read dispatch: get_store_overview through createToolRuntime with tenant filters', async () => {
+    const now = new Date();
+    const stamp = now.toISOString();
+    const { client, calls } = makeFakeTenantClient({
+        sales: () => ({
+            items: [{ id: 'sale1', total: 1000, channel: 'pos', created: stamp, status: 'completed' }],
+        }),
+        sales_orders: (_method, payload) => {
+            const filter = String(payload.filter ?? '');
+            if (filter.includes('capture_source')) return { items: [] };
+            return { items: [{ id: 'order1', status: 'draft', total: 300 }] };
+        },
+        product_variants: () => ({ items: [{ id: 'v1', stock_level: 1, low_stock_threshold: 5 }] }),
+        invoices: () => ({ items: [{ id: 'i1', grand_total: 200, paid_amount: 50, status: 'pending' }] }),
+    });
+    const createClientCalls: string[] = [];
+    const backend = createLuminilaBackend(makeConfig(), {
+        createClient: async (accountEmail) => {
+            createClientCalls.push(accountEmail);
+            return client;
+        },
+        env: {},
+    });
+
+    // listTools is pure and does not connect.
+    assert.equal(backend.listTools().length, 10);
+    assert.equal(createClientCalls.length, 0);
+
+    const outcome = await backend.callTool('get_store_overview', { days: 7 });
+    assert.equal(outcome.kind, 'result');
+    if (outcome.kind !== 'result') return;
+    assert.equal(outcome.isError, false);
+    assert.deepEqual(outcome.structured?.data, {
+        windowDays: 7,
+        revenue: 1000,
+        revenueToday: 1000,
+        salesCount: 1,
+        averageOrderValue: 1000,
+        pendingSalesOrders: 1,
+        lowStockVariantCount: 1,
+        unpaidInvoiceCount: 1,
+        outstandingReceivable: 150,
+    });
+    assert.ok(outcome.text.includes('revenue 1000'));
+    assert.deepEqual(createClientCalls, ['fixture-admin@swarm.invalid']);
+    assert.ok(calls.length >= 5);
+    for (const call of calls) {
+        const filter = String(call.payload.filter ?? '');
+        assert.ok(
+            filter.includes('account_email="fixture-admin@swarm.invalid"'),
+            `${call.collection} filter missing tenant: ${filter}`
+        );
+    }
+
+    // Fresh client per tools/call.
+    await backend.callTool('get_store_overview', { days: 7 });
+    assert.equal(createClientCalls.length, 2);
+});
+
+test('backend read dispatch: search_products returns product/variant stock data', async () => {
+    const { client, calls } = makeFakeTenantClient({
+        products: () => ({
+            items: [
+                { id: 'p1', name: 'Gold Ring', sku: 'SKU-1', category: 'rings', base_price: 100, is_active: true },
+            ],
+        }),
+        product_variants: () => ({
+            items: [
+                {
+                    id: 'v1',
+                    product: 'p1',
+                    variant_name: 'Size 6',
+                    size: '6',
+                    color: 'gold',
+                    stock_level: 2,
+                    price_adjustment: 0,
+                },
+            ],
+        }),
+    });
+    const backend = createLuminilaBackend(makeConfig(), {
+        createClient: async () => client,
+        env: {},
+    });
+    const outcome = await backend.callTool('search_products', { query: 'Gold', limit: 5 });
+    assert.equal(outcome.kind, 'result');
+    if (outcome.kind !== 'result') return;
+    assert.equal(outcome.isError, false);
+    const data = outcome.structured?.data as {
+        count: number;
+        products: Array<{ id: string; sku: string; totalStock: number; variants: Array<{ name: string }> }>;
+    };
+    assert.equal(data.count, 1);
+    assert.equal(data.products[0].id, 'p1');
+    assert.equal(data.products[0].sku, 'SKU-1');
+    assert.equal(data.products[0].totalStock, 2);
+    assert.equal(data.products[0].variants[0].name, 'Size 6');
+    assert.ok(calls[0].collection === 'products');
+    assert.ok(String(calls[0].payload.filter).includes('account_email="fixture-admin@swarm.invalid"'));
+    assert.ok(String(calls[0].payload.filter).includes('is_active = true'));
+    assert.ok(calls.some((call) => call.collection === 'product_variants'));
+});
+
+test('backend: invalid authStore and client creation failure map to BACKEND_UNAVAILABLE', async () => {
+    const invalidClient = {
+        authStore: { isValid: false },
+        collection: () => {
+            throw new Error('must not query');
+        },
+    };
+    const invalidBackend = createLuminilaBackend(makeConfig(), {
+        createClient: async () => invalidClient,
+        env: {},
+    });
+    const outcome = await invalidBackend.callTool('get_store_overview', { days: 7 });
+    assert.deepEqual(outcome, { kind: 'result', text: BACKEND_UNAVAILABLE_TEXT, isError: true });
+    assert.equal(
+        BACKEND_UNAVAILABLE_TEXT,
+        'The data store is unavailable. Check the MCP server configuration and try again.'
+    );
+
+    const throwingBackend = createLuminilaBackend(makeConfig(), {
+        createClient: async () => {
+            throw new Error('connection refused to secret-host');
+        },
+        env: {},
+    });
+    const outcome2 = await throwingBackend.callTool('get_store_overview', { days: 7 });
+    assert.deepEqual(outcome2, { kind: 'result', text: BACKEND_UNAVAILABLE_TEXT, isError: true });
+    assert.ok(!JSON.stringify(outcome2).includes('secret-host'));
+});
+
+// ---------------------------------------------------------------------------
 // Launcher and stdio loop
 // ---------------------------------------------------------------------------
 
@@ -990,6 +1543,119 @@ test('stdio loop: oversize line emits one MESSAGE_TOO_LARGE, resyncs, and EOF pr
     });
     const ids = lines.slice(1).map((line) => JSON.parse(line).id).sort();
     assert.deepEqual(ids, [2, 3]);
+});
+
+test('stdio loop: CRLF at exact MAX_LINE_BYTES accepted; +1 byte rejected', async () => {
+    const skeleton = requestLine(11, 'ping', { pad: '' });
+    const padLen = MAX_LINE_BYTES - Buffer.byteLength(skeleton, 'utf8');
+    assert.ok(padLen > 0);
+    const exactLine = requestLine(11, 'ping', { pad: 'x'.repeat(padLen) });
+    assert.equal(Buffer.byteLength(exactLine, 'utf8'), MAX_LINE_BYTES);
+    const overLine = requestLine(12, 'ping', { pad: 'x'.repeat(padLen + 1) });
+    assert.equal(Buffer.byteLength(overLine, 'utf8'), MAX_LINE_BYTES + 1);
+    const result = await runProcess(process.execPath, [LAUNCHER], {
+        cwd: REPO_ROOT,
+        env: cleanMinimalEnv(),
+        input: `${exactLine}\r\n${overLine}\r\n`,
+        timeoutMs: 45000,
+    });
+    assert.equal(result.code, 0, `stderr=${result.stderr}`);
+    const lines = result.stdout
+        .split(/\r?\n/)
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0].id, 11);
+    assert.deepEqual(lines[0].result, {});
+    assert.equal(lines[1].id, null);
+    assert.deepEqual(lines[1].error, {
+        code: -32600,
+        message: 'Message too large.',
+        data: { code: 'MESSAGE_TOO_LARGE', maxBytes: 1048576 },
+    });
+});
+
+test('two sequential launcher processes do not share handshake state', async () => {
+    const first = await runProcess(process.execPath, [LAUNCHER], {
+        cwd: os.tmpdir(),
+        env: cleanMinimalEnv(),
+        input: `${requestLine(1, 'initialize', { protocolVersion: '2025-11-25' })}\n${requestLine(2, 'tools/list', {})}\n`,
+        timeoutMs: 45000,
+    });
+    assert.equal(first.code, 0, `stderr=${first.stderr}`);
+    const firstLines = first.stdout
+        .split(/\r?\n/)
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line));
+    assert.equal(firstLines.length, 2);
+    assert.equal(firstLines[0].result.protocolVersion, '2025-11-25');
+    assert.ok(!('resultType' in firstLines[0].result));
+    assert.equal(firstLines[1].result.tools.length, 10);
+    assert.ok(!('resultType' in firstLines[1].result));
+
+    const second = await runProcess(process.execPath, [LAUNCHER], {
+        cwd: os.tmpdir(),
+        env: cleanMinimalEnv(),
+        input: `${requestLine(2, 'tools/list', {})}\n`,
+        timeoutMs: 45000,
+    });
+    assert.equal(second.code, 0, `stderr=${second.stderr}`);
+    const secondLines = second.stdout
+        .split(/\r?\n/)
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line));
+    assert.equal(secondLines.length, 1);
+    assert.deepEqual(secondLines[0].error, {
+        code: -32602,
+        message: 'Protocol version metadata is required.',
+        data: { code: 'MISSING_PROTOCOL_VERSION', supportedVersions: [...SUPPORTED_VERSIONS] },
+    });
+});
+
+test('EOF awaits an in-flight tools/call before exiting 0', async () => {
+    const authServer = http.createServer((req, res) => {
+        req.resume();
+        setTimeout(() => {
+            res.statusCode = 400;
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ code: 400, message: 'invalid credentials', data: {} }));
+        }, 120);
+    });
+    await new Promise<void>((resolve) => authServer.listen(0, '127.0.0.1', () => resolve()));
+    const address = authServer.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    try {
+        const callLine = requestLine(1, 'tools/call', {
+            name: 'get_store_overview',
+            arguments: { days: 7 },
+            _meta: {
+                'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+                'io.modelcontextprotocol/clientCapabilities': {},
+            },
+        });
+        const result = await runProcess(process.execPath, [LAUNCHER], {
+            cwd: REPO_ROOT,
+            env: cleanMinimalEnv({
+                PB_URL: `http://127.0.0.1:${port}`,
+                POCKETBASE_SUPERUSER_EMAIL: 'fixture-superuser@swarm.invalid',
+                POCKETBASE_SUPERUSER_PASSWORD: 'throwaway-password-123',
+            }),
+            input: `${callLine}\n`,
+            timeoutMs: 45000,
+        });
+        assert.equal(result.code, 0, `stderr=${result.stderr}`);
+        const lines = result.stdout
+            .split(/\r?\n/)
+            .filter((line) => line.length > 0)
+            .map((line) => JSON.parse(line));
+        assert.equal(lines.length, 1, `stdout=${result.stdout}`);
+        assert.equal(lines[0].id, 1);
+        assert.equal(lines[0].result.isError, true);
+        assert.equal(lines[0].result.content[0].text, BACKEND_UNAVAILABLE_TEXT);
+        assert.equal(lines[0].result.resultType, 'complete');
+    } finally {
+        await new Promise<void>((resolve) => authServer.close(() => resolve()));
+    }
 });
 
 test('older-peer SDK client lists 10 tools through launcher', async () => {

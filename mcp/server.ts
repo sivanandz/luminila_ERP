@@ -88,7 +88,15 @@ function runStdioLoop(handler: Handler): Promise<number> {
                 if (nl !== -1) {
                     const linePart = data.subarray(0, nl);
                     data = data.subarray(nl + 1);
-                    if (buffer.length + linePart.length > MAX_LINE_BYTES) {
+                    const combinedLen = buffer.length + linePart.length;
+                    const lastByte =
+                        linePart.length > 0
+                            ? linePart[linePart.length - 1]
+                            : buffer.length > 0
+                              ? buffer[buffer.length - 1]
+                              : -1;
+                    const effectiveLen = combinedLen - (lastByte === 0x0d ? 1 : 0);
+                    if (effectiveLen > MAX_LINE_BYTES) {
                         emitTooLarge();
                         buffer = Buffer.alloc(0);
                         continue;
@@ -118,7 +126,8 @@ function runStdioLoop(handler: Handler): Promise<number> {
             if (!discarding && buffer.length > 0) {
                 const remaining = buffer;
                 buffer = Buffer.alloc(0);
-                if (remaining.length > MAX_LINE_BYTES) {
+                const effectiveLen = remaining.length - (remaining[remaining.length - 1] === 0x0d ? 1 : 0);
+                if (effectiveLen > MAX_LINE_BYTES) {
                     emitTooLarge();
                 } else {
                     processLine(remaining);
@@ -166,7 +175,12 @@ async function main(): Promise<void> {
     });
 
     const code = await runStdioLoop(handler);
-    process.exit(code);
+    // Prefer a clean natural exit (Node 26 can abort when process.exit races a
+    // closing fetch/libuv handle on Windows); force only if lingering handles
+    // keep the event loop alive.
+    process.exitCode = code;
+    const forceExit = setTimeout(() => process.exit(code), 250);
+    forceExit.unref();
 }
 
 main().catch(() => {
