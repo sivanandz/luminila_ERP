@@ -10,7 +10,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
     FROZEN_MCP_ENV_KEYS,
+    MAX_RESPONSE_LINE_BYTES,
     buildCallRequests,
     buildConfigOutput,
     buildToolsRequests,
@@ -814,6 +815,36 @@ test('call hang mode: exit 2 BRIDGE_TIMEOUT within --timeout-ms', async () => {
     assert.ok(elapsed < 15000, `timeout took too long: ${elapsed}ms`);
 });
 
+test('bridge rejects a server response line over the 4 MiB cap including the completed line', async () => {
+    const dir = makeTempDir();
+    try {
+        const serverFile = path.join(dir, 'huge-line-server.mjs');
+        writeFileSync(
+            serverFile,
+            [
+                "process.stdin.setEncoding('utf8');",
+                "process.stdin.once('data', () => {",
+                "  const prefix = '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"pad\":\"';",
+                `  const pad = 'A'.repeat(${MAX_RESPONSE_LINE_BYTES} - prefix.length);`,
+                '  process.stdout.write(prefix + pad);',
+                "  setTimeout(() => process.stdout.write('\"}}\\n'), 50);",
+                '});',
+            ].join('\n')
+        );
+        const result = await runBridge(
+            ['--server', serverFile, '--protocol', '2026-07-28', 'call', 'get_store_overview', '{}'],
+            { env: { FAKE_MCP_MODE: 'normal' } }
+        );
+        assert.equal(result.code, 2);
+        const envelope = parseJsonStdout(result.stdout);
+        const error = envelope.error as Record<string, unknown>;
+        assert.equal(error.code, 'BRIDGE_SERVER_EXIT');
+        assert.equal(error.message, 'The MCP server exited before responding.');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('call bad-json mode: exit 2 BRIDGE_SERVER_EXIT', async () => {
     const result = await runBridge(
         ['--server', FIXTURE_REL, '--protocol', '2026-07-28', 'call', 'get_store_overview', '{"days":7}'],
@@ -972,4 +1003,145 @@ test('config uses PB_URL/ACCOUNT_EMAIL env and never copies secret values', asyn
         LUMINILA_MCP_ENABLE_WRITES: '0',
         LUMINILA_MCP_ACTOR: 'mcp-client',
     });
+});
+
+// ---------------------------------------------------------------------------
+// B-s2: config example, README, secret-shape scan
+// ---------------------------------------------------------------------------
+
+const B_OWNED_FILES = [
+    'mcp/bridge.mjs',
+    'mcp/bridge.ts',
+    'mcp/bridge-lib.ts',
+    'mcp/gemini-config.example.json',
+    'mcp/README.md',
+    'mcp/fixtures/fake-mcp-server.mjs',
+];
+
+const SECRET_SHAPE_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
+    { name: 'CANARY sentinel', pattern: /CANARY/ },
+    { name: 'shpat_ token', pattern: /shpat_/ },
+    { name: 'sk- token', pattern: /sk-[A-Za-z0-9_-]{20,}/ },
+    { name: 'PEM private key', pattern: /-----BEGIN/ },
+];
+
+test('gemini-config.example.json matches the frozen example shape and 7 env keys', () => {
+    const raw = readFileSync(GEMINI_CONFIG_EXAMPLE, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const expected = {
+        mcpServers: {
+            luminila: {
+                command: 'node',
+                args: ['<ABS_REPO_PATH>/mcp/launcher.mjs'],
+                env: {
+                    PB_URL: 'http://127.0.0.1:8090',
+                    ACCOUNT_EMAIL: '<set-your-account-email>',
+                    POCKETBASE_SUPERUSER_EMAIL: '<set-superuser-email>',
+                    POCKETBASE_SUPERUSER_PASSWORD: '<set-superuser-password>',
+                    LUMINILA_MCP_PROFILE: 'analyst',
+                    LUMINILA_MCP_ENABLE_WRITES: '0',
+                    LUMINILA_MCP_ACTOR: 'mcp-client',
+                },
+            },
+        },
+    };
+    assert.deepEqual(parsed, expected);
+    const luminila = (parsed.mcpServers as Record<string, Record<string, unknown>>).luminila;
+    assert.deepEqual(Object.keys(luminila.env as Record<string, unknown>), [...FROZEN_MCP_ENV_KEYS]);
+    assert.deepEqual(
+        Object.keys(luminila.env as Record<string, unknown>),
+        Object.keys(buildConfigOutput(REPO_ROOT, {}).mcpServers.luminila.env)
+    );
+    const rawEnvValues = JSON.stringify(luminila.env);
+    for (const { name, pattern } of SECRET_SHAPE_PATTERNS) {
+        assert.equal(pattern.test(rawEnvValues), false, `example env matches forbidden pattern: ${name}`);
+    }
+});
+
+test('README covers required sections, environment table, write safety and manual disclaimer', () => {
+    const readme = readFileSync(README_PATH, 'utf8');
+    assert.ok(readme.length > 1000, 'README looks too short');
+    const requiredHeadings = [
+        'Gemini Desktop v1.28.1 limitation',
+        'Quick start for Gemini CLI and Antigravity',
+        'Task mode and the CLI bridge',
+        'Environment variables',
+        'Tools and write safety',
+        'Troubleshooting',
+        'Manual Gemini Desktop Task-mode check',
+    ];
+    for (const heading of requiredHeadings) {
+        assert.equal(readme.includes(`## ${heading}`), true, `missing heading: ${heading}`);
+    }
+    const requiredKeywords = [
+        'no MCP client',
+        'Gemini CLI',
+        'Antigravity',
+        'mcpServers',
+        '<ABS_REPO_PATH>',
+        'mcp/launcher.mjs',
+        'absolute path',
+        'Task mode',
+        'node mcp/bridge.mjs tools',
+        'node mcp/bridge.mjs call',
+        'node mcp/bridge.mjs config',
+        'PB_URL',
+        'ACCOUNT_EMAIL',
+        'NEXT_PUBLIC_ACCOUNT_EMAIL',
+        'POCKETBASE_SUPERUSER_EMAIL',
+        'POCKETBASE_SUPERUSER_PASSWORD',
+        'PB_ADMIN_EMAIL',
+        'PB_ADMIN_PASSWORD',
+        'LUMINILA_MCP_PROFILE',
+        'LUMINILA_MCP_ENABLE_WRITES',
+        'LUMINILA_MCP_ACTOR',
+        'LUMINILA_MCP_TIMEOUT_MS',
+        'operator',
+        '"confirm": true',
+        'audit',
+        'cwd',
+        'tsx',
+        'credentials',
+        'DEP0205',
+        '--require-live',
+        'user-performed',
+        'not verified by shell probes',
+        'get_store_overview',
+        'search_products',
+        'get_low_stock',
+        'search_customers',
+        'list_orders',
+        'get_order',
+        'list_invoices',
+        'get_sales_report',
+        'get_expenses_summary',
+        'get_record_details',
+        'create_customer',
+        'add_order_note',
+    ];
+    for (const keyword of requiredKeywords) {
+        assert.equal(readme.includes(keyword), true, `missing README keyword: ${keyword}`);
+    }
+    for (const { name, pattern } of SECRET_SHAPE_PATTERNS) {
+        assert.equal(pattern.test(readme), false, `README matches forbidden pattern: ${name}`);
+    }
+});
+
+test('B-owned files contain no sentinel values, secret shapes or real password values', () => {
+    for (const relativePath of B_OWNED_FILES) {
+        const filePath = path.join(REPO_ROOT, relativePath);
+        const text = readFileSync(filePath, 'utf8');
+        for (const { name, pattern } of SECRET_SHAPE_PATTERNS) {
+            assert.equal(pattern.test(text), false, `${relativePath} matches forbidden pattern: ${name}`);
+        }
+        const passwordAssignment = /POCKETBASE_SUPERUSER_PASSWORD["']?\s*[:=]\s*["']?([^"'\s,}]+)/g;
+        let match: RegExpExecArray | null;
+        while ((match = passwordAssignment.exec(text)) !== null) {
+            const value = match[1];
+            assert.ok(
+                value === '<set-superuser-password>' || value === 'PLACEHOLDER_SUPERUSER_PASSWORD',
+                `${relativePath} assigns POCKETBASE_SUPERUSER_PASSWORD a non-placeholder value`
+            );
+        }
+    }
 });

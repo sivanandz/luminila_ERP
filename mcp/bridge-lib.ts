@@ -580,6 +580,10 @@ export function runExchange(options: ExchangeOptions): Promise<ExchangeOutcome> 
                 } else {
                     lineBuffer = piece;
                 }
+                if (lineBuffer.length > MAX_RESPONSE_LINE_BYTES) {
+                    fail(new BridgeFailure('BRIDGE_SERVER_EXIT', SERVER_EXIT_MESSAGE));
+                    return;
+                }
                 handleStdoutLine(lineBuffer.toString('utf8'));
                 start = i + 1;
                 if (settled) return;
