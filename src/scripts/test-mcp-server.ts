@@ -1,0 +1,1038 @@
+/**
+ * Team A tests for the Luminila MCP server core.
+ *
+ * Run: node --import tsx src/scripts/test-mcp-server.ts
+ *
+ * Covers config, protocol framing/versions/notifications/timeouts/error table,
+ * launcher behavior, and (in later slices) catalog/read dispatch, write gate,
+ * sanitization and redaction. No live PocketBase required.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { spawn } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { McpConfigError, resolveMcpConfig } from '../../mcp/config';
+import type { McpConfig } from '../../mcp/config';
+import {
+    createMcpHandler,
+    MAX_LINE_BYTES,
+    PRIMARY_VERSION,
+    SUPPORTED_VERSIONS,
+} from '../../mcp/protocol';
+import type { McpBackend, McpToolDescriptor, ToolCallOutcome } from '../../mcp/protocol';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const LAUNCHER = path.join(REPO_ROOT, 'mcp', 'launcher.mjs');
+const MIN_ACCOUNT = 'fixture-admin@swarm.invalid';
+
+const READ_DESC: McpToolDescriptor = {
+    name: 'get_store_overview',
+    title: 'Store overview',
+    description: 'Fixture read tool.',
+    inputSchema: {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        type: 'object',
+        properties: { days: { type: 'integer' } },
+        additionalProperties: false,
+    },
+    annotations: {
+        title: 'Store overview',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+    },
+};
+
+const WRITE_DESC: McpToolDescriptor = {
+    name: 'create_customer',
+    title: 'Create customer',
+    description: 'Fixture write tool.',
+    inputSchema: {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        type: 'object',
+        properties: { name: { type: 'string' } },
+        required: ['name'],
+        additionalProperties: false,
+    },
+    annotations: {
+        title: 'Create customer',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+    },
+};
+
+const META_2026 = {
+    _meta: {
+        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientCapabilities': {},
+    },
+};
+
+const META_2025_11 = {
+    _meta: {
+        'io.modelcontextprotocol/protocolVersion': '2025-11-25',
+        'io.modelcontextprotocol/clientCapabilities': {},
+    },
+};
+
+function metaFor(version: string): { _meta: Record<string, unknown> } {
+    return {
+        _meta: {
+            'io.modelcontextprotocol/protocolVersion': version,
+            'io.modelcontextprotocol/clientCapabilities': {},
+        },
+    };
+}
+
+interface FakeBackendOptions {
+    tools?: McpToolDescriptor[];
+    listTools?: () => unknown;
+    callTool?: (name: unknown, args: unknown) => unknown;
+}
+
+function makeFakeBackend(options: FakeBackendOptions = {}) {
+    const calls: Array<{ name: unknown; args: unknown }> = [];
+    let listCalls = 0;
+    const backend: McpBackend = {
+        listTools: () => {
+            listCalls += 1;
+            if (options.listTools) return options.listTools() as McpToolDescriptor[];
+            return options.tools ?? [READ_DESC, WRITE_DESC];
+        },
+        callTool: async (name: unknown, args: unknown): Promise<ToolCallOutcome> => {
+            calls.push({ name, args });
+            if (options.callTool) return (await options.callTool(name, args)) as ToolCallOutcome;
+            return {
+                kind: 'result',
+                text: `ok:${String(name)}`,
+                structured: { summary: `ok:${String(name)}`, data: { name, args } },
+                isError: false,
+            };
+        },
+    };
+    return { backend, calls, listCalls: () => listCalls };
+}
+
+function makeHandler(backend: McpBackend, timeoutMs = 300) {
+    return createMcpHandler({
+        backend,
+        serverInfo: { name: 'luminila-mcp', version: '1.0.0' },
+        timeoutMs,
+    });
+}
+
+function requestLine(id: string | number, method: string, params?: unknown): string {
+    const message: Record<string, unknown> = { jsonrpc: '2.0', id, method };
+    if (params !== undefined) message.params = params;
+    return JSON.stringify(message);
+}
+
+async function rpc(
+    handler: ReturnType<typeof createMcpHandler>,
+    id: string | number,
+    method: string,
+    params?: unknown
+): Promise<Record<string, unknown>> {
+    const raw = await handler.handleLine(requestLine(id, method, params));
+    assert.ok(raw !== null, `expected a response line for ${method}`);
+    return JSON.parse(raw) as Record<string, unknown>;
+}
+
+function cleanMinimalEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    const stripped = /^(PB_URL|NEXT_PUBLIC_POCKETBASE_URL|NEXT_PUBLIC_ACCOUNT_EMAIL|ACCOUNT_EMAIL|POCKETBASE_SUPERUSER_EMAIL|POCKETBASE_SUPERUSER_PASSWORD|PB_ADMIN_EMAIL|PB_ADMIN_PASSWORD|TENANT_MODE|NEXT_PUBLIC_TENANT_MODE)$/;
+    for (const key of Object.keys(env)) {
+        if (stripped.test(key) || key.startsWith('LUMINILA_MCP_')) delete env[key];
+    }
+    env.ACCOUNT_EMAIL = MIN_ACCOUNT;
+    env.LUMINILA_MCP_PROFILE = 'analyst';
+    env.LUMINILA_MCP_ENABLE_WRITES = '0';
+    for (const [key, value] of Object.entries(extra)) env[key] = value;
+    return env;
+}
+
+interface RunResult {
+    code: number | null;
+    signal: NodeJS.Signals | null;
+    stdout: string;
+    stderr: string;
+}
+
+function runProcess(
+    command: string,
+    args: string[],
+    options: {
+        cwd?: string;
+        env?: NodeJS.ProcessEnv;
+        input?: string;
+        timeoutMs?: number;
+    } = {}
+): Promise<RunResult> {
+    return new Promise<RunResult>((resolve, reject) => {
+        const child = spawn(command, args, {
+            cwd: options.cwd ?? REPO_ROOT,
+            env: options.env ?? process.env,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk: string) => {
+            stdout += chunk;
+        });
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk: string) => {
+            stderr += chunk;
+        });
+        const timer = setTimeout(() => {
+            child.kill();
+            reject(new Error(`process timed out: ${command} ${args.join(' ')}`));
+        }, options.timeoutMs ?? 45000);
+        child.on('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+        child.on('close', (code, signal) => {
+            clearTimeout(timer);
+            resolve({ code, signal, stdout, stderr });
+        });
+        if (options.input !== undefined) child.stdin.write(options.input);
+        child.stdin.end();
+    });
+}
+
+function baseEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+    return { NEXT_PUBLIC_ACCOUNT_EMAIL: 'Fixture-Admin@Swarm.Invalid', ...extra };
+}
+
+function expectConfigError(env: NodeJS.ProcessEnv, code: string): void {
+    let caught: unknown;
+    try {
+        resolveMcpConfig(env);
+    } catch (error) {
+        caught = error;
+    }
+    assert.ok(caught instanceof McpConfigError, `expected McpConfigError ${code}`);
+    assert.equal((caught as McpConfigError).code, code);
+}
+
+// ---------------------------------------------------------------------------
+// Config resolution
+// ---------------------------------------------------------------------------
+
+test('config: defaults and account precedence', () => {
+    const cfg = resolveMcpConfig(baseEnv());
+    assert.equal(cfg.accountEmail, 'fixture-admin@swarm.invalid');
+    assert.equal(cfg.profile, 'analyst');
+    assert.equal(cfg.writesEnabled, false);
+    assert.equal(cfg.actor, 'mcp-client');
+    assert.equal(cfg.timeoutMs, 15000);
+    assert.deepEqual(cfg.secretValues, []);
+
+    const serverOnly = resolveMcpConfig({ ACCOUNT_EMAIL: '  Mixed@Case.Invalid ' });
+    assert.equal(serverOnly.accountEmail, 'mixed@case.invalid');
+
+    const bothEqual = resolveMcpConfig({
+        ACCOUNT_EMAIL: 'same@swarm.invalid',
+        NEXT_PUBLIC_ACCOUNT_EMAIL: ' SAME@swarm.invalid ',
+    });
+    assert.equal(bothEqual.accountEmail, 'same@swarm.invalid');
+});
+
+test('config: profile, writes, actor and timeout parsing', () => {
+    const operator = resolveMcpConfig(
+        baseEnv({
+            LUMINILA_MCP_PROFILE: ' operator ',
+            LUMINILA_MCP_ENABLE_WRITES: ' TRUE ',
+            LUMINILA_MCP_ACTOR: ' mcp-operator ',
+            LUMINILA_MCP_TIMEOUT_MS: ' 120000 ',
+        })
+    );
+    assert.equal(operator.profile, 'operator');
+    assert.equal(operator.writesEnabled, true);
+    assert.equal(operator.actor, 'mcp-operator');
+    assert.equal(operator.timeoutMs, 120000);
+
+    for (const falsy of ['0', 'false', 'FALSE', '', '   ']) {
+        const cfg = resolveMcpConfig(baseEnv({ LUMINILA_MCP_ENABLE_WRITES: falsy }));
+        assert.equal(cfg.writesEnabled, false);
+    }
+    const minTimeout = resolveMcpConfig(baseEnv({ LUMINILA_MCP_TIMEOUT_MS: '100' }));
+    assert.equal(minTimeout.timeoutMs, 100);
+
+    const actor120 = 'a'.repeat(120);
+    assert.equal(resolveMcpConfig(baseEnv({ LUMINILA_MCP_ACTOR: actor120 })).actor, actor120);
+});
+
+test('config: fail-closed error codes', () => {
+    expectConfigError({}, 'ACCOUNT_EMAIL_REQUIRED');
+    expectConfigError({ ACCOUNT_EMAIL: '   ' }, 'ACCOUNT_EMAIL_REQUIRED');
+    expectConfigError(
+        { ACCOUNT_EMAIL: 'a@swarm.invalid', NEXT_PUBLIC_ACCOUNT_EMAIL: 'b@swarm.invalid' },
+        'ACCOUNT_EMAIL_MISMATCH'
+    );
+    expectConfigError(baseEnv({ LUMINILA_MCP_PROFILE: 'admin' }), 'INVALID_PROFILE');
+    for (const bad of ['yes', '2', 'on', 'truthy']) {
+        expectConfigError(baseEnv({ LUMINILA_MCP_ENABLE_WRITES: bad }), 'INVALID_WRITES_FLAG');
+    }
+    expectConfigError(baseEnv({ LUMINILA_MCP_ACTOR: 'x'.repeat(121) }), 'INVALID_ACTOR');
+    for (const bad of ['99', '120001', '100.5', 'abc', '-100', '1e3', '100ms']) {
+        expectConfigError(baseEnv({ LUMINILA_MCP_TIMEOUT_MS: bad }), 'INVALID_TIMEOUT');
+    }
+    expectConfigError(baseEnv({ TENANT_MODE: 'multi' }), 'MULTI_ACCOUNT_UNSUPPORTED');
+    expectConfigError(baseEnv({ NEXT_PUBLIC_TENANT_MODE: 'MULTI' }), 'MULTI_ACCOUNT_UNSUPPORTED');
+    // Both single is allowed.
+    assert.equal(resolveMcpConfig(baseEnv({ TENANT_MODE: 'single', NEXT_PUBLIC_TENANT_MODE: 'single' })).profile, 'analyst');
+});
+
+test('config: secret collection masks only matching keys of length >= 4', () => {
+    const cfg = resolveMcpConfig(
+        baseEnv({
+            POCKETBASE_SUPERUSER_PASSWORD: 'super-secret-value',
+            PB_ADMIN_PASSWORD: 'abcd',
+            SHORT_TOKEN: 'abc',
+            OPENAI_COMPAT_API_KEY: 'sk-long-key-value',
+            CUSTOMER_SESSION_SECRET: 'session-secret-value',
+            LUMINILA_MCP_ACTOR: 'actor-value',
+            ACCOUNT_EMAIL_EMPTY_SECRET: '',
+        })
+    );
+    assert.ok(cfg.secretValues.includes('super-secret-value'));
+    assert.ok(cfg.secretValues.includes('abcd'));
+    assert.ok(cfg.secretValues.includes('sk-long-key-value'));
+    assert.ok(cfg.secretValues.includes('session-secret-value'));
+    assert.ok(!cfg.secretValues.includes('abc'));
+    assert.ok(!cfg.secretValues.includes('actor-value'));
+    assert.ok(!cfg.secretValues.includes(''));
+    assert.equal(new Set(cfg.secretValues).size, cfg.secretValues.length);
+    for (const secret of cfg.secretValues) {
+        assert.ok(!String(new McpConfigError('X').message).includes(secret));
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Framing / error table
+// ---------------------------------------------------------------------------
+
+test('framing: parse errors, non-object JSON, batches, invalid requests', async () => {
+    const { backend } = makeFakeBackend();
+    const handler = makeHandler(backend);
+
+    const parse = JSON.parse((await handler.handleLine('{not json')) as string);
+    assert.deepEqual(parse, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error.', data: { code: 'PARSE_ERROR' } },
+    });
+
+    for (const raw of ['"text"', '123', 'true', 'null']) {
+        const response = JSON.parse((await handler.handleLine(raw)) as string);
+        assert.deepEqual(response.error, {
+            code: -32600,
+            message: 'Invalid Request.',
+            data: { code: 'INVALID_REQUEST' },
+        });
+        assert.equal(response.id, null);
+    }
+
+    for (const raw of ['[]', '[{}]', '[{"jsonrpc":"2.0","id":1,"method":"ping"}]']) {
+        const response = JSON.parse((await handler.handleLine(raw)) as string);
+        assert.deepEqual(response, {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Invalid Request.', data: { code: 'BATCH_NOT_SUPPORTED' } },
+        });
+    }
+
+    const badJsonrpc = JSON.parse((await handler.handleLine('{"jsonrpc":"1.0","id":7,"method":"ping"}')) as string);
+    assert.equal(badJsonrpc.id, 7);
+    assert.deepEqual(badJsonrpc.error.data, { code: 'INVALID_REQUEST' });
+
+    for (const badId of ['{"jsonrpc":"2.0","id":null,"method":"ping"}', '{"jsonrpc":"2.0","id":true,"method":"ping"}', '{"jsonrpc":"2.0","id":{},"method":"ping"}']) {
+        const response = JSON.parse((await handler.handleLine(badId)) as string);
+        assert.equal(response.id, null);
+        assert.deepEqual(response.error, {
+            code: -32600,
+            message: 'Invalid Request.',
+            data: { code: 'INVALID_REQUEST' },
+        });
+    }
+
+    for (const badMethod of [
+        '{"jsonrpc":"2.0","id":8}',
+        '{"jsonrpc":"2.0","id":8,"method":""}',
+        '{"jsonrpc":"2.0","id":8,"method":5}',
+    ]) {
+        const response = JSON.parse((await handler.handleLine(badMethod)) as string);
+        assert.equal(response.id, 8);
+        assert.deepEqual(response.error.data, { code: 'INVALID_REQUEST' });
+    }
+});
+
+test('framing: empty lines, whitespace lines, CRLF and oversize lines', async () => {
+    const { backend } = makeFakeBackend();
+    const handler = makeHandler(backend);
+    assert.equal(await handler.handleLine(''), null);
+    assert.equal(await handler.handleLine('   \t  '), null);
+    const crlf = JSON.parse((await handler.handleLine('{"jsonrpc":"2.0","id":1,"method":"ping"}\r')) as string);
+    assert.deepEqual(crlf.result, {});
+
+    const huge = `{"jsonrpc":"2.0","id":1,"method":"ping","pad":"${'x'.repeat(MAX_LINE_BYTES)}"}`;
+    const response = JSON.parse((await handler.handleLine(huge)) as string);
+    assert.deepEqual(response, {
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+            code: -32600,
+            message: 'Message too large.',
+            data: { code: 'MESSAGE_TOO_LARGE', maxBytes: 1048576 },
+        },
+    });
+});
+
+test('notifications: silent and never execute side effects; notifications/* with id -> METHOD_NOT_FOUND', async () => {
+    const { backend, calls } = makeFakeBackend();
+    const handler = makeHandler(backend);
+
+    assert.equal(await handler.handleLine('{"jsonrpc":"2.0","method":"notifications/initialized"}'), null);
+    assert.equal(await handler.handleLine('{"jsonrpc":"2.0","method":"notifications/cancelled"}'), null);
+    assert.equal(await handler.handleLine('{"jsonrpc":"2.0","method":"notifications/unknown"}'), null);
+    assert.equal(await handler.handleLine('{"jsonrpc":"2.0","method":"some/unknown"}'), null);
+    assert.equal(await handler.handleLine(JSON.stringify({ jsonrpc: '2.0', method: 'tools/list' })), null);
+    assert.equal(
+        await handler.handleLine(
+            JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'get_store_overview', arguments: {} } })
+        ),
+        null
+    );
+    assert.equal(calls.length, 0);
+    assert.equal(await handler.handleLine('{"jsonrpc":"2.0","method":"tools/call","params":null}'), null);
+
+    const withId = JSON.parse(
+        (await handler.handleLine('{"jsonrpc":"2.0","id":9,"method":"notifications/initialized"}')) as string
+    );
+    assert.deepEqual(withId, {
+        jsonrpc: '2.0',
+        id: 9,
+        error: { code: -32601, message: 'Method not found.', data: { code: 'METHOD_NOT_FOUND' } },
+    });
+
+    const unknown = JSON.parse((await handler.handleLine('{"jsonrpc":"2.0","id":5,"method":"resources/list"}')) as string);
+    assert.deepEqual(unknown, {
+        jsonrpc: '2.0',
+        id: 5,
+        error: { code: -32601, message: 'Method not found.', data: { code: 'METHOD_NOT_FOUND' } },
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Versions / discovery / initialize / ping
+// ---------------------------------------------------------------------------
+
+test('discover: exact 2026-07-28 payload without handshake or metadata', async () => {
+    const { backend } = makeFakeBackend();
+    const handler = makeHandler(backend);
+    const raw = await handler.handleLine('{"jsonrpc":"2.0","id":1,"method":"server/discover"}');
+    assert.equal(
+        raw,
+        '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28","supportedVersions":["2026-07-28","2025-11-25","2025-06-18","2024-11-05"],"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"luminila-mcp","version":"1.0.0"},"resultType":"complete"}}'
+    );
+    assert.deepEqual([...SUPPORTED_VERSIONS], ['2026-07-28', '2025-11-25', '2025-06-18', '2024-11-05']);
+    assert.equal(PRIMARY_VERSION, '2026-07-28');
+});
+
+test('initialize: version selection and validation', async () => {
+    const { backend } = makeFakeBackend();
+
+    for (const version of ['2025-11-25', '2025-06-18', '2024-11-05']) {
+        const handler = makeHandler(backend);
+        const response = await rpc(handler, 1, 'initialize', {
+            protocolVersion: version,
+            capabilities: {},
+            clientInfo: { name: 'test', version: '1.0.0' },
+        });
+        const result = response.result as Record<string, unknown>;
+        assert.deepEqual(result, {
+            protocolVersion: version,
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: 'luminila-mcp', version: '1.0.0' },
+        });
+        assert.ok(!('resultType' in result));
+    }
+
+    const fresh = makeHandler(backend);
+    const missing = await rpc(fresh, 1, 'initialize', { capabilities: {} });
+    assert.deepEqual(missing.result, {
+        protocolVersion: '2026-07-28',
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: 'luminila-mcp', version: '1.0.0' },
+        resultType: 'complete',
+    });
+
+    const unsupportedString = await rpc(makeHandler(backend), 1, 'initialize', { protocolVersion: '2099-01-01' });
+    assert.equal((unsupportedString.result as Record<string, unknown>).protocolVersion, '2026-07-28');
+    assert.equal((unsupportedString.result as Record<string, unknown>).resultType, 'complete');
+
+    const noParams = await rpc(makeHandler(backend), 1, 'initialize');
+    assert.equal((noParams.result as Record<string, unknown>).protocolVersion, '2026-07-28');
+
+    const nonString = await rpc(makeHandler(backend), 1, 'initialize', { protocolVersion: 123 });
+    assert.deepEqual(nonString.error, { code: -32602, message: 'Invalid params.', data: { code: 'INVALID_PARAMS' } });
+
+    for (const badParams of ['x', [], null, 5]) {
+        const response = await rpc(makeHandler(backend), 2, 'initialize', badParams);
+        assert.deepEqual(response.error, {
+            code: -32602,
+            message: 'Invalid params.',
+            data: { code: 'INVALID_PARAMS' },
+        });
+    }
+});
+
+test('ping: always empty result without version metadata', async () => {
+    const { backend } = makeFakeBackend();
+    const handler = makeHandler(backend);
+    const raw = await handler.handleLine('{"jsonrpc":"2.0","id":2,"method":"ping"}');
+    assert.equal(raw, '{"jsonrpc":"2.0","id":2,"result":{}}');
+    const withMeta = await rpc(handler, 3, 'ping', { _meta: { 'io.modelcontextprotocol/protocolVersion': '2025-06-18' } });
+    assert.deepEqual(withMeta.result, {});
+});
+
+// ---------------------------------------------------------------------------
+// Metadata, precedence, descriptor/result matrix
+// ---------------------------------------------------------------------------
+
+test('version precedence: _meta wins over handshake in both directions', async () => {
+    const { backend } = makeFakeBackend();
+    const handler = makeHandler(backend);
+
+    await rpc(handler, 1, 'initialize', { protocolVersion: '2025-11-25' });
+    const listLegacy = await rpc(handler, 2, 'tools/list', {});
+    assert.ok(!('resultType' in (listLegacy.result as Record<string, unknown>)));
+    assert.equal((listLegacy.result as { tools: McpToolDescriptor[] }).tools.length, 2);
+
+    const list2026 = await rpc(handler, 3, 'tools/list', META_2026);
+    assert.equal((list2026.result as Record<string, unknown>).resultType, 'complete');
+
+    // Handshake state is unchanged by a request-level override.
+    const listLegacyAgain = await rpc(handler, 4, 'tools/list', {});
+    assert.ok(!('resultType' in (listLegacyAgain.result as Record<string, unknown>)));
+
+    const handler2 = makeHandler(backend);
+    await rpc(handler2, 1, 'initialize', { protocolVersion: '2024-11-05' });
+    const list2024 = await rpc(handler2, 2, 'tools/list', {});
+    const tool2024 = (list2024.result as { tools: Array<Record<string, unknown>> }).tools[0];
+    assert.deepEqual(Object.keys(tool2024), ['name', 'description', 'inputSchema']);
+
+    const list2025 = await rpc(handler2, 3, 'tools/list', META_2025_11);
+    const tool2025 = (list2025.result as { tools: Array<Record<string, unknown>> }).tools[0];
+    assert.deepEqual(Object.keys(tool2025), ['name', 'title', 'description', 'inputSchema', 'annotations']);
+});
+
+test('version metadata errors: missing, unsupported, malformed, legacy tolerance', async () => {
+    const { backend } = makeFakeBackend();
+    const handler = makeHandler(backend);
+
+    const missing = await rpc(handler, 1, 'tools/list', {});
+    assert.deepEqual(missing.error, {
+        code: -32602,
+        message: 'Protocol version metadata is required.',
+        data: { code: 'MISSING_PROTOCOL_VERSION', supportedVersions: [...SUPPORTED_VERSIONS] },
+    });
+
+    const unsupported = await rpc(handler, 2, 'tools/list', metaFor('2099-01-01'));
+    assert.deepEqual(unsupported.error, {
+        code: -32602,
+        message: 'Unsupported protocol version.',
+        data: { code: 'UNSUPPORTED_PROTOCOL_VERSION', supportedVersions: [...SUPPORTED_VERSIONS] },
+    });
+
+    for (const badMeta of ['x', [], null, 5]) {
+        const response = await rpc(handler, 3, 'tools/list', { _meta: badMeta });
+        assert.deepEqual(response.error, {
+            code: -32602,
+            message: 'Invalid params.',
+            data: { code: 'INVALID_PARAMS' },
+        });
+    }
+
+    // Plain protocolVersion/clientCapabilities tolerated when namespaced is absent.
+    const legacyMeta = await rpc(handler, 4, 'tools/list', {
+        _meta: { protocolVersion: '2024-11-05', clientCapabilities: {} },
+    });
+    assert.ok(!('resultType' in (legacyMeta.result as Record<string, unknown>)));
+    const legacyTool = (legacyMeta.result as { tools: Array<Record<string, unknown>> }).tools[0];
+    assert.ok(!('title' in legacyTool));
+
+    // Namespaced wins over plain when both are present.
+    const both = await rpc(handler, 5, 'tools/list', {
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2025-06-18', protocolVersion: '2024-11-05' },
+    });
+    const bothTool = (both.result as { tools: Array<Record<string, unknown>> }).tools[0];
+    assert.ok('title' in bothTool);
+    assert.ok('annotations' in bothTool);
+});
+
+test('descriptor projection matrix: 2026/2025-11/2025-06 full; 2024 minimal', async () => {
+    const { backend } = makeFakeBackend({ tools: [READ_DESC] });
+    for (const version of ['2026-07-28', '2025-11-25', '2025-06-18']) {
+        const handler = makeHandler(backend);
+        const response = await rpc(handler, 1, 'tools/list', metaFor(version));
+        const result = response.result as { tools: Array<Record<string, unknown>>; resultType?: string };
+        assert.deepEqual(result.tools, [
+            {
+                name: 'get_store_overview',
+                title: 'Store overview',
+                description: 'Fixture read tool.',
+                inputSchema: READ_DESC.inputSchema,
+                annotations: READ_DESC.annotations,
+            },
+        ]);
+        if (version === '2026-07-28') {
+            assert.equal(result.resultType, 'complete');
+        } else {
+            assert.ok(!('resultType' in result));
+        }
+    }
+    const handler2024 = makeHandler(backend);
+    const r2024 = await rpc(handler2024, 1, 'tools/list', metaFor('2024-11-05'));
+    const result2024 = r2024.result as { tools: Array<Record<string, unknown>>; resultType?: string };
+    assert.deepEqual(result2024.tools, [
+        {
+            name: 'get_store_overview',
+            description: 'Fixture read tool.',
+            inputSchema: READ_DESC.inputSchema,
+        },
+    ]);
+    assert.ok(!('resultType' in result2024));
+});
+
+test('tools/call result matrix and tool error shape', async () => {
+    const { backend, calls } = makeFakeBackend();
+
+    const h2026 = makeHandler(backend);
+    const r2026 = await rpc(h2026, 1, 'tools/call', {
+        name: 'get_store_overview',
+        arguments: { days: 7 },
+        ...META_2026,
+    });
+    assert.deepEqual(r2026.result, {
+        content: [{ type: 'text', text: 'ok:get_store_overview' }],
+        structuredContent: { summary: 'ok:get_store_overview', data: { name: 'get_store_overview', args: { days: 7 } } },
+        isError: false,
+        resultType: 'complete',
+    });
+    assert.deepEqual(calls[0], { name: 'get_store_overview', args: { days: 7 } });
+
+    for (const version of ['2025-11-25', '2025-06-18']) {
+        const handler = makeHandler(backend);
+        const response = await rpc(handler, 1, 'tools/call', {
+            name: 'get_store_overview',
+            ...metaFor(version),
+        });
+        const result = response.result as Record<string, unknown>;
+        assert.deepEqual(result.content, [{ type: 'text', text: 'ok:get_store_overview' }]);
+        assert.ok('structuredContent' in result);
+        assert.equal(result.isError, false);
+        assert.ok(!('resultType' in result));
+    }
+    assert.deepEqual(calls[calls.length - 1].args, {});
+
+    const h2024 = makeHandler(backend);
+    const r2024 = await rpc(h2024, 1, 'tools/call', {
+        name: 'get_store_overview',
+        arguments: {},
+        ...metaFor('2024-11-05'),
+    });
+    assert.deepEqual(r2024.result, {
+        content: [{ type: 'text', text: 'ok:get_store_overview' }],
+        isError: false,
+    });
+
+    const failing = makeFakeBackend({
+        callTool: async () => ({
+            kind: 'result',
+            text: 'Tool execution failed.',
+            structured: { summary: 'ignored', data: { leak: true } },
+            isError: true,
+        }),
+    });
+    const failHandler = makeHandler(failing.backend);
+    const fail2026 = await rpc(failHandler, 1, 'tools/call', {
+        name: 'x',
+        arguments: {},
+        ...META_2026,
+    });
+    assert.deepEqual(fail2026.result, {
+        content: [{ type: 'text', text: 'Tool execution failed.' }],
+        isError: true,
+        resultType: 'complete',
+    });
+    const fail2024 = await rpc(failHandler, 2, 'tools/call', {
+        name: 'x',
+        arguments: {},
+        ...metaFor('2024-11-05'),
+    });
+    assert.deepEqual(fail2024.result, {
+        content: [{ type: 'text', text: 'Tool execution failed.' }],
+        isError: true,
+    });
+
+    const rpcErrorBackend = makeFakeBackend({
+        callTool: async () => ({
+            kind: 'rpc-error',
+            error: { code: -32602, message: 'Tool is not available.', data: { code: 'TOOL_NOT_AVAILABLE' } },
+        }),
+    });
+    const rpcErr = await rpc(makeHandler(rpcErrorBackend.backend), 4, 'tools/call', {
+        name: 'create_customer',
+        arguments: {},
+        ...META_2026,
+    });
+    assert.deepEqual(rpcErr.error, {
+        code: -32602,
+        message: 'Tool is not available.',
+        data: { code: 'TOOL_NOT_AVAILABLE' },
+    });
+});
+
+test('tools/call params validation and rpc error table rows', async () => {
+    const { backend } = makeFakeBackend();
+    const handler = makeHandler(backend);
+
+    for (const bad of ['x', [], null, 7]) {
+        const response = await rpc(handler, 1, 'tools/call', bad);
+        assert.deepEqual(response.error, {
+            code: -32602,
+            message: 'Invalid params.',
+            data: { code: 'INVALID_PARAMS' },
+        });
+    }
+
+    const malformedMeta = await rpc(handler, 2, 'tools/call', {
+        name: 'x',
+        arguments: {},
+        _meta: 'nope',
+    });
+    assert.deepEqual(malformedMeta.error, {
+        code: -32602,
+        message: 'Invalid params.',
+        data: { code: 'INVALID_PARAMS' },
+    });
+
+    const errorRows = [
+        {
+            raw: '{bad',
+            expected: { code: -32700, message: 'Parse error.', data: { code: 'PARSE_ERROR' } },
+            id: null,
+        },
+        {
+            raw: '[]',
+            expected: { code: -32600, message: 'Invalid Request.', data: { code: 'BATCH_NOT_SUPPORTED' } },
+            id: null,
+        },
+        {
+            raw: '42',
+            expected: { code: -32600, message: 'Invalid Request.', data: { code: 'INVALID_REQUEST' } },
+            id: null,
+        },
+        {
+            raw: '{"jsonrpc":"2.0","id":4,"method":"unknown/method"}',
+            expected: { code: -32601, message: 'Method not found.', data: { code: 'METHOD_NOT_FOUND' } },
+            id: 4,
+        },
+        {
+            raw: '{"jsonrpc":"2.0","id":4,"method":"ping","params":"str"}',
+            expected: { code: -32602, message: 'Invalid params.', data: { code: 'INVALID_PARAMS' } },
+            id: 4,
+        },
+        {
+            raw: '{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}',
+            expected: {
+                code: -32602,
+                message: 'Protocol version metadata is required.',
+                data: { code: 'MISSING_PROTOCOL_VERSION', supportedVersions: [...SUPPORTED_VERSIONS] },
+            },
+            id: 4,
+        },
+        {
+            raw: '{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"bad"}}}',
+            expected: {
+                code: -32602,
+                message: 'Unsupported protocol version.',
+                data: { code: 'UNSUPPORTED_PROTOCOL_VERSION', supportedVersions: [...SUPPORTED_VERSIONS] },
+            },
+            id: 4,
+        },
+    ];
+    for (const row of errorRows) {
+        const raw = await handler.handleLine(row.raw);
+        const response = JSON.parse(raw as string);
+        assert.equal(response.jsonrpc, '2.0');
+        assert.equal(response.id, row.id);
+        assert.deepEqual(response.error, row.expected);
+        assert.ok(!('result' in response));
+        assert.ok(!(raw as string).includes('"stack"'));
+    }
+});
+
+test('backend.listTools throw/reject maps to INTERNAL_ERROR and server stays alive', async () => {
+    const throwing = makeFakeBackend({
+        listTools: () => {
+            throw new Error('boom at secret.ts:12');
+        },
+    });
+    const h1 = makeHandler(throwing.backend);
+    const r1 = await rpc(h1, 1, 'tools/list', META_2026);
+    assert.deepEqual(r1.error, { code: -32603, message: 'Internal error.', data: { code: 'INTERNAL_ERROR' } });
+    assert.ok(!JSON.stringify(r1).includes('secret.ts'));
+    assert.deepEqual((await rpc(h1, 2, 'ping')).result, {});
+
+    const rejecting = makeFakeBackend({
+        listTools: () => Promise.reject(new Error('nope')),
+    });
+    const h2 = makeHandler(rejecting.backend);
+    const r2 = await rpc(h2, 3, 'tools/list', META_2026);
+    assert.deepEqual(r2.error, { code: -32603, message: 'Internal error.', data: { code: 'INTERNAL_ERROR' } });
+    assert.deepEqual((await rpc(h2, 4, 'ping')).result, {});
+});
+
+test('backend.callTool rejection maps to isError Tool execution failed.', async () => {
+    const rejecting = makeFakeBackend({
+        callTool: async () => {
+            throw new Error('backend exploded at C:/secret/path.ts:9');
+        },
+    });
+    const handler = makeHandler(rejecting.backend);
+    const response = await rpc(handler, 1, 'tools/call', {
+        name: 'get_store_overview',
+        arguments: {},
+        ...META_2026,
+    });
+    assert.deepEqual(response.result, {
+        content: [{ type: 'text', text: 'Tool execution failed.' }],
+        isError: true,
+        resultType: 'complete',
+    });
+    assert.deepEqual((await rpc(handler, 2, 'ping')).result, {});
+});
+
+test('timeout: hanging call times out, ping stays responsive, late rejection is swallowed', async () => {
+    const { backend } = makeFakeBackend({
+        callTool: () => new Promise(() => {}),
+    });
+    const handler = makeHandler(backend, 60);
+    const response = await rpc(handler, 1, 'tools/call', {
+        name: 'get_store_overview',
+        arguments: {},
+        ...META_2026,
+    });
+    assert.deepEqual(response.result, {
+        content: [{ type: 'text', text: 'Tool execution timed out.' }],
+        isError: true,
+        resultType: 'complete',
+    });
+    assert.deepEqual((await rpc(handler, 2, 'ping')).result, {});
+
+    const lateReject = makeFakeBackend({
+        callTool: () => new Promise((_, reject) => setTimeout(() => reject(new Error('late')), 120)),
+    });
+    const h2 = makeHandler(lateReject.backend, 40);
+    const timedOut = await rpc(h2, 3, 'tools/call', {
+        name: 'x',
+        arguments: {},
+        ...metaFor('2025-11-25'),
+    });
+    assert.deepEqual(timedOut.result, {
+        content: [{ type: 'text', text: 'Tool execution timed out.' }],
+        isError: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.deepEqual((await rpc(h2, 4, 'ping')).result, {});
+});
+
+test('interleaved requests may complete out of order', async () => {
+    const { backend } = makeFakeBackend({
+        callTool: async (name) => {
+            const delay = name === 'slow' ? 80 : 1;
+            await new Promise((resolve) => setTimeout(resolve, delay));
+            return {
+                kind: 'result',
+                text: `done:${String(name)}`,
+                structured: { summary: `done:${String(name)}`, data: { name } },
+                isError: false,
+            };
+        },
+    });
+    const handler = makeHandler(backend, 2000);
+    const first = handler.handleLine(
+        requestLine(101, 'tools/call', { name: 'slow', arguments: {}, ...META_2026 })
+    );
+    const second = handler.handleLine(
+        requestLine(102, 'tools/call', { name: 'fast', arguments: {}, ...META_2026 })
+    );
+    const secondResponse = JSON.parse((await second) as string);
+    assert.equal(secondResponse.id, 102);
+    assert.equal((secondResponse.result as { content: Array<{ text: string }> }).content[0].text, 'done:fast');
+    const firstResponse = JSON.parse((await first) as string);
+    assert.equal(firstResponse.id, 101);
+    assert.equal((firstResponse.result as { content: Array<{ text: string }> }).content[0].text, 'done:slow');
+});
+
+// ---------------------------------------------------------------------------
+// Launcher and stdio loop
+// ---------------------------------------------------------------------------
+
+test('launcher: config errors exit 2 with MCP_CONFIG_ERROR and empty stdout', async () => {
+    const cases: Array<{ env: NodeJS.ProcessEnv; code: string }> = [
+        { env: cleanMinimalEnv({ LUMINILA_MCP_PROFILE: 'admin' }), code: 'INVALID_PROFILE' },
+        { env: cleanMinimalEnv({ LUMINILA_MCP_ENABLE_WRITES: 'maybe' }), code: 'INVALID_WRITES_FLAG' },
+        { env: cleanMinimalEnv({ LUMINILA_MCP_TIMEOUT_MS: '50', POCKETBASE_SUPERUSER_PASSWORD: 'CANARY-config-secret' }), code: 'INVALID_TIMEOUT' },
+        { env: cleanMinimalEnv({ TENANT_MODE: 'multi' }), code: 'MULTI_ACCOUNT_UNSUPPORTED' },
+    ];
+    const missingAccount = cleanMinimalEnv();
+    delete missingAccount.ACCOUNT_EMAIL;
+    cases.push({ env: missingAccount, code: 'ACCOUNT_EMAIL_REQUIRED' });
+    cases.push({
+        env: cleanMinimalEnv({ NEXT_PUBLIC_ACCOUNT_EMAIL: 'other@swarm.invalid' }),
+        code: 'ACCOUNT_EMAIL_MISMATCH',
+    });
+
+    for (const entry of cases) {
+        const result = await runProcess(process.execPath, [LAUNCHER], {
+            cwd: os.tmpdir(),
+            env: entry.env,
+            input: '',
+            timeoutMs: 30000,
+        });
+        assert.equal(result.code, 2, `expected exit 2 for ${entry.code}, stderr=${result.stderr}`);
+        assert.equal(result.stdout, '');
+        assert.ok(
+            result.stderr.includes(`MCP_CONFIG_ERROR: ${entry.code}`),
+            `stderr did not contain MCP_CONFIG_ERROR: ${entry.code}: ${result.stderr}`
+        );
+        assert.ok(!result.stderr.includes('CANARY-config-secret'));
+    }
+});
+
+test('launcher: works from any cwd with minimal PB-env-free MCP env', async () => {
+    const result = await runProcess(process.execPath, [LAUNCHER], {
+        cwd: os.tmpdir(),
+        env: cleanMinimalEnv(),
+        input: `${requestLine(1, 'server/discover')}\n${requestLine(2, 'ping')}\n`,
+        timeoutMs: 45000,
+    });
+    assert.equal(result.code, 0, `stderr=${result.stderr}`);
+    const lines = result.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+    assert.equal(lines.length, 2, `stdout=${result.stdout}`);
+    const responses = lines.map((line) => JSON.parse(line));
+    for (const response of responses) {
+        assert.equal(response.jsonrpc, '2.0');
+    }
+    assert.equal(responses[0].id, 1);
+    assert.equal((responses[0].result as Record<string, unknown>).protocolVersion, '2026-07-28');
+    assert.equal((responses[0].result as Record<string, unknown>).resultType, 'complete');
+    assert.equal(responses[1].id, 2);
+    assert.deepEqual(responses[1].result, {});
+});
+
+test('launcher: temp-directory copy without node_modules fails cleanly on stderr', async () => {
+    const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'luminila-mcp-launcher-'));
+    const sub = path.join(tempRoot, 'sub');
+    mkdirSync(sub, { recursive: true });
+    const copy = path.join(sub, 'launcher.mjs');
+    copyFileSync(LAUNCHER, copy);
+    try {
+        const result = await runProcess(process.execPath, [copy], {
+            cwd: sub,
+            env: cleanMinimalEnv(),
+            input: '',
+            timeoutMs: 30000,
+        });
+        assert.equal(result.stdout, '');
+        assert.notEqual(result.code, 0);
+        assert.ok(result.stderr.trim().length > 0);
+    } finally {
+        rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test('stdio loop: oversize line emits one MESSAGE_TOO_LARGE, resyncs, and EOF processes pending buffer', async () => {
+    const big = 'x'.repeat(MAX_LINE_BYTES + 32);
+    const input = `${big}\n${requestLine(2, 'ping')}\r\n${requestLine(3, 'ping')}`;
+    const result = await runProcess(process.execPath, [LAUNCHER], {
+        cwd: REPO_ROOT,
+        env: cleanMinimalEnv(),
+        input,
+        timeoutMs: 45000,
+    });
+    assert.equal(result.code, 0, `stderr=${result.stderr}`);
+    const lines = result.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+    assert.equal(lines.length, 3, `got ${lines.length} lines: ${lines.map((l) => l.slice(0, 80)).join(' | ')}`);
+    const tooLarge = JSON.parse(lines[0]);
+    assert.deepEqual(tooLarge, {
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+            code: -32600,
+            message: 'Message too large.',
+            data: { code: 'MESSAGE_TOO_LARGE', maxBytes: 1048576 },
+        },
+    });
+    const ids = lines.slice(1).map((line) => JSON.parse(line).id).sort();
+    assert.deepEqual(ids, [2, 3]);
+});
+
+test('older-peer SDK client lists 10 tools through launcher', async () => {
+    let sdkClient: any;
+    let sdkStdio: any;
+    try {
+        sdkClient = await import('@modelcontextprotocol/sdk/client/index.js');
+        sdkStdio = await import('@modelcontextprotocol/sdk/client/stdio.js');
+    } catch {
+        console.log('SKIP older-peer');
+        return;
+    }
+    const transport = new sdkStdio.StdioClientTransport({
+        command: process.execPath,
+        args: [LAUNCHER],
+        cwd: REPO_ROOT,
+        env: cleanMinimalEnv() as Record<string, string>,
+        stderr: 'pipe',
+    });
+    const client = new sdkClient.Client({ name: 'luminila-mcp-test', version: '1.0.0' });
+    try {
+        await client.connect(transport);
+        const listed = await client.listTools();
+        assert.equal(listed.tools.length, 10);
+        assert.deepEqual(
+            listed.tools.map((tool: { name: string }) => tool.name),
+            [
+                'get_store_overview',
+                'search_products',
+                'get_low_stock',
+                'search_customers',
+                'list_orders',
+                'get_order',
+                'list_invoices',
+                'get_sales_report',
+                'get_expenses_summary',
+                'get_record_details',
+            ]
+        );
+    } finally {
+        await client.close().catch(() => {});
+    }
+});
+
+// Keep the imported config type referenced for future slices.
+export type _TeamATestConfig = McpConfig;
