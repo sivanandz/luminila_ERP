@@ -151,6 +151,8 @@ const ENV_KEYS_TO_SCRUB = [
     'PB_URL',
     'POCKETBASE_SUPERUSER_EMAIL',
     'POCKETBASE_SUPERUSER_PASSWORD',
+    'PB_SUPERUSER_EMAIL',
+    'PB_SUPERUSER_PASSWORD',
     'PB_ADMIN_EMAIL',
     'PB_ADMIN_PASSWORD',
 ];
@@ -1144,4 +1146,68 @@ test('B-owned files contain no sentinel values, secret shapes or real password v
             );
         }
     }
+});
+
+// ---------------------------------------------------------------------------
+// B-s3: live verifier gating (the live body runs only at integration)
+// ---------------------------------------------------------------------------
+
+test('verify-mcp-live gating: SKIP exit 0 by default, LIVE_CHECK_BLOCKED exit 3 with --require-live', async () => {
+    const runVerify = (
+        args: string[],
+        env: Record<string, string | undefined>
+    ): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+        new Promise((resolve, reject) => {
+            const child = spawn(
+                process.execPath,
+                [
+                    '--import',
+                    'tsx',
+                    path.join(REPO_ROOT, 'src', 'scripts', 'verify-mcp-live.ts'),
+                    ...args,
+                ],
+                {
+                    cwd: REPO_ROOT,
+                    env: buildEnv(env),
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                    windowsHide: true,
+                }
+            );
+            let stdout = '';
+            let stderr = '';
+            child.stdout.on('data', (chunk: Buffer) => {
+                stdout += chunk.toString('utf8');
+            });
+            child.stderr.on('data', (chunk: Buffer) => {
+                stderr += chunk.toString('utf8');
+            });
+            child.on('error', reject);
+            child.on('close', (code) => resolve({ code, stdout, stderr }));
+        });
+
+    const skip = await runVerify([], {});
+    assert.equal(skip.code, 0, skip.stderr);
+    assert.ok(skip.stdout.includes('SKIP verify-mcp-live:'), skip.stdout);
+
+    const blocked = await runVerify(['--require-live'], {});
+    assert.equal(blocked.code, 3, blocked.stderr);
+    assert.ok(blocked.stdout.includes('LIVE_CHECK_BLOCKED:'), blocked.stdout);
+
+    const unreachableEnv = {
+        PB_SUPERUSER_EMAIL: 'dummy',
+        PB_SUPERUSER_PASSWORD: 'dummy',
+        ACCOUNT_EMAIL: 'fixture-admin@swarm.invalid',
+        PB_URL: 'http://127.0.0.1:1',
+    };
+    const unreachableSkip = await runVerify([], unreachableEnv);
+    assert.equal(unreachableSkip.code, 0, unreachableSkip.stderr);
+    assert.ok(unreachableSkip.stdout.includes('SKIP verify-mcp-live:'), unreachableSkip.stdout);
+
+    const unreachableBlocked = await runVerify(['--require-live'], unreachableEnv);
+    assert.equal(unreachableBlocked.code, 3, unreachableBlocked.stderr);
+    assert.ok(unreachableBlocked.stdout.includes('LIVE_CHECK_BLOCKED:'), unreachableBlocked.stdout);
+
+    const envFlagBlocked = await runVerify([], { ...unreachableEnv, LUMINILA_MCP_REQUIRE_LIVE: '1' });
+    assert.equal(envFlagBlocked.code, 3, envFlagBlocked.stderr);
+    assert.ok(envFlagBlocked.stdout.includes('LIVE_CHECK_BLOCKED:'), envFlagBlocked.stdout);
 });
