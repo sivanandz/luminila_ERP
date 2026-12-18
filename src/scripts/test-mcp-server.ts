@@ -11,7 +11,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -1748,6 +1749,43 @@ test('write execution through handler projects 2026 result shape with confirm', 
         message: 'Write tools require confirm: true.',
         data: { code: 'CONFIRM_REQUIRED' },
     });
+});
+
+// ---------------------------------------------------------------------------
+// Env template (A-s4)
+// ---------------------------------------------------------------------------
+
+test('env.example.txt: MCP section has 11 commented keys, placeholders only, base content unchanged', () => {
+    const raw = readFileSync(path.join(REPO_ROOT, 'env.example.txt'), 'utf8');
+    const text = raw.replace(/\r\n/g, '\n');
+    const marker = '# ===========================================\n# MCP SERVER (Optional - Gemini CLI / Antigravity / Task-mode bridge)';
+    const index = text.indexOf(marker);
+    assert.ok(index > 0, 'MCP section marker present');
+    const prefix = text.slice(0, index).replace(/\n+$/, '\n');
+    const prefixHash = createHash('sha256').update(prefix).digest('hex');
+    assert.equal(prefixHash, '8b39a992ab22c77788943d2c3763dd15045b0424ca6857c3b6ce8c088a6115f3');
+
+    const section = text.slice(index);
+    const keys = [
+        'PB_URL',
+        'ACCOUNT_EMAIL',
+        'NEXT_PUBLIC_ACCOUNT_EMAIL',
+        'POCKETBASE_SUPERUSER_EMAIL',
+        'POCKETBASE_SUPERUSER_PASSWORD',
+        'PB_ADMIN_EMAIL',
+        'PB_ADMIN_PASSWORD',
+        'LUMINILA_MCP_PROFILE',
+        'LUMINILA_MCP_ENABLE_WRITES',
+        'LUMINILA_MCP_ACTOR',
+        'LUMINILA_MCP_TIMEOUT_MS',
+    ];
+    for (const key of keys) {
+        assert.ok(new RegExp(`^# ${key}=`, 'm').test(section), `missing commented ${key}`);
+        assert.ok(!new RegExp(`^${key}=`, 'm').test(section), `${key} must remain commented`);
+    }
+    assert.ok(!/^POCKETBASE_SUPERUSER_PASSWORD=/m.test(section));
+    assert.ok(!/^PB_ADMIN_PASSWORD=/m.test(section));
+    assert.ok(!/shpat_|sk-[A-Za-z0-9]{20,}|-----BEGIN/.test(section), 'secret-looking value in MCP section');
 });
 
 // ---------------------------------------------------------------------------
