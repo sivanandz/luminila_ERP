@@ -22,6 +22,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { redactSecrets } from '../lib/ai/guardrails';
+import { pbBound } from '../lib/analytics-v2/range';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const RUN_ROOT = path.resolve(REPO_ROOT, '..', '..');
@@ -1308,22 +1309,35 @@ async function computeExpectedOverview(owner: string): Promise<{
     outstandingReceivable: number;
 }> {
     const now = new Date();
-    const windowFromIso = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    // Mirror the shared handler's rollingWindow bound: pbBound converts the ISO
+    // 'T' separator to PB's stored space format (erp-read.ts / pb-util.ts).
+    const windowFromIso = pbBound(new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString());
     const ownerFilter = `account_email = "${escapeFilterValue(owner)}"`;
+    const bound = escapeFilterValue(windowFromIso);
 
-    const salesRows = await listRecordsFilter(
-        'sales',
-        `${ownerFilter} && created >= "${escapeFilterValue(windowFromIso)}"`
-    );
+    const [salesRows, b2bOrders] = await Promise.all([
+        listRecordsFilter('sales', `${ownerFilter} && created >= "${bound}"`),
+        // Mirror the shared get_store_overview handler (erp-read.ts:139-143):
+        // settled manual B2B sales_orders count as revenue unless they are
+        // storefront/WhatsApp channel mirrors.
+        listRecordsFilter(
+            'sales_orders',
+            `${ownerFilter} && (order_date >= "${bound}" || created >= "${bound}") && (status = "confirmed" || status = "shipped" || status = "delivered" || status = "invoiced") && (capture_source = "" || (capture_source != "storefront" && capture_source != "whatsapp"))`
+        ),
+    ]);
     const activeSales = salesRows.filter((row) => String(row.status ?? '') !== 'cancelled');
-    const revenue = round2(activeSales.reduce((sum, row) => sum + (Number(row.total) || 0), 0));
     const todayKey = localDayKey(now.toISOString());
-    const revenueToday = round2(
-        activeSales
-            .filter((row) => localDayKey(String(row.created ?? '')) === todayKey)
-            .reduce((sum, row) => sum + (Number(row.total) || 0), 0)
-    );
-    const salesCount = activeSales.length;
+    const salesRevenue = activeSales.reduce((sum, row) => sum + (Number(row.total) || 0), 0);
+    const salesRevenueToday = activeSales
+        .filter((row) => localDayKey(String(row.created ?? '')) === todayKey)
+        .reduce((sum, row) => sum + (Number(row.total) || 0), 0);
+    const b2bRevenue = b2bOrders.reduce((sum, row) => sum + (Number(row.total) || 0), 0);
+    const b2bRevenueToday = b2bOrders
+        .filter((row) => localDayKey(String(row.order_date || row.created || '')) === todayKey)
+        .reduce((sum, row) => sum + (Number(row.total) || 0), 0);
+    const revenue = round2(salesRevenue + b2bRevenue);
+    const revenueToday = round2(salesRevenueToday + b2bRevenueToday);
+    const salesCount = activeSales.length + b2bOrders.length;
     const averageOrderValue = salesCount > 0 ? round2(revenue / salesCount) : 0;
 
     const pendingOrders = await listRecordsFilter(
@@ -1608,7 +1622,9 @@ async function runWriteChecks(
             `entity_type = "customer" && entity_id = "${escapeFilterValue(customerId)}"`
         );
         for (const logRow of createLogs) trackId('activity_logs', String(logRow.id));
-        const createLog = createLogs.find((row) => row.action === 'create');
+        const createAuditRows = createLogs.filter((row) => row.action === 'create');
+        checkEqual('write on: exactly one create audit row', createAuditRows.length, 1);
+        const createLog = createAuditRows[0];
         check('write on: create_customer audit row exists', createLog !== undefined);
         if (createLog) {
             checkEqual('write on: audit action create', createLog.action, 'create');
@@ -1662,7 +1678,9 @@ async function runWriteChecks(
             `entity_type = "order" && entity_id = "${escapeFilterValue(seed.orderId)}"`
         );
         for (const logRow of noteLogs) trackId('activity_logs', String(logRow.id));
-        const noteLog = noteLogs.find((row) => row.action === 'update');
+        const updateAuditRows = noteLogs.filter((row) => row.action === 'update');
+        checkEqual('write on: exactly one update audit row', updateAuditRows.length, 1);
+        const noteLog = updateAuditRows[0];
         check('write on: add_order_note audit row exists', noteLog !== undefined);
         if (noteLog) {
             checkEqual('write on: note audit action update', noteLog.action, 'update');
@@ -1887,8 +1905,9 @@ async function runCanaryChecks(): Promise<void> {
     check('canary: server exits 0 after EOF', exitCode === 0, `exit ${String(exitCode)}`);
     check('canary: request cycle completed', failedOk && pingOk);
 
+    const rawStderr = session.stderrText;
     const secrets = Array.from(new Set([canary, superPassword, ...collectSecretEnvValues()].filter((value) => value.length >= 4)));
-    const maskedStderr = redactSecrets(session.stderrText, secrets);
+    const maskedStderr = redactSecrets(rawStderr, secrets);
     const maskedStdout = session.stdoutText;
     const stderrPath = path.join(EVIDENCE_DIR, 'mcp-error.stderr.txt');
     writeFileSync(stderrPath, maskedStderr.endsWith('\n') || maskedStderr === '' ? maskedStderr : `${maskedStderr}\n`, 'utf8');
@@ -1896,9 +1915,11 @@ async function runCanaryChecks(): Promise<void> {
     check('canary: stdout contains no canary', !maskedStdout.includes(canary));
     check('canary: stdout contains no stack frames', !maskedStdout.includes(' at '));
     check('canary: stdout contains no account_email filter text', !maskedStdout.includes('account_email='));
-    check('canary: stderr contains no canary', !maskedStderr.includes(canary));
-    check('canary: stderr contains no stack frames', !maskedStderr.includes(' at '));
-    check('canary: stderr contains no account_email filter text', !maskedStderr.includes('account_email='));
+    // Assertions run on the RAW stderr captured from the server; masking is for
+    // the evidence file only, so a raw canary leak must fail these checks.
+    check('canary: stderr contains no canary', !rawStderr.includes(canary));
+    check('canary: stderr contains no stack frames', !rawStderr.includes(' at '));
+    check('canary: stderr contains no account_email filter text', !rawStderr.includes('account_email='));
 }
 
 // ---------------------------------------------------------------------------

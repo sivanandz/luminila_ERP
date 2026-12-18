@@ -1244,3 +1244,59 @@ test('package.json has exact test:mcp, verify:mcp and appended test suffix', () 
     assert.equal(typeof scripts.typecheck, 'string');
     assert.equal(typeof scripts.lint, 'string');
 });
+
+// ---------------------------------------------------------------------------
+// B-s3 review follow-up (Important 1, Minor 1-2) static guards
+// ---------------------------------------------------------------------------
+
+test('verify-mcp-live review fixes: raw stderr assertions, audit uniqueness, pbBound + B2B overview mirror', () => {
+    const source = readFileSync(
+        path.join(REPO_ROOT, 'src', 'scripts', 'verify-mcp-live.ts'),
+        'utf8'
+    );
+    // Important 1: assertions run on raw stderr BEFORE masking; the masked copy
+    // is evidence only, so a raw canary leak can fail the checks.
+    assert.equal(source.includes('const rawStderr = session.stderrText;'), true);
+    assert.equal(source.includes('!rawStderr.includes(canary)'), true);
+    assert.equal(source.includes("!rawStderr.includes(' at ')"), true);
+    assert.equal(source.includes("!rawStderr.includes('account_email=')"), true);
+    assert.equal(source.includes('!maskedStderr.includes('), false);
+    assert.equal(source.includes('redactSecrets(rawStderr, secrets)'), true);
+    assert.equal(source.includes("path.join(EVIDENCE_DIR, 'mcp-error.stderr.txt')"), true);
+
+    // Minor 1: exactly one create audit row and one update audit row.
+    assert.equal(
+        source.includes(
+            "checkEqual('write on: exactly one create audit row', createAuditRows.length, 1)"
+        ),
+        true
+    );
+    assert.equal(
+        source.includes(
+            "checkEqual('write on: exactly one update audit row', updateAuditRows.length, 1)"
+        ),
+        true
+    );
+
+    // Minor 2: pbBound T->space window bound and B2B sales_orders mirror.
+    assert.equal(source.includes("import { pbBound } from '../lib/analytics-v2/range';"), true);
+    assert.equal(source.includes('const windowFromIso = pbBound('), true);
+    assert.equal(
+        source.includes('(order_date >= "${bound}" || created >= "${bound}")'),
+        true
+    );
+    assert.equal(
+        source.includes(
+            '(status = "confirmed" || status = "shipped" || status = "delivered" || status = "invoiced")'
+        ),
+        true
+    );
+    assert.equal(
+        source.includes(
+            '(capture_source = "" || (capture_source != "storefront" && capture_source != "whatsapp"))'
+        ),
+        true
+    );
+    assert.equal(source.includes('activeSales.length + b2bOrders.length'), true);
+    assert.equal(source.includes('salesRevenue + b2bRevenue'), true);
+});
