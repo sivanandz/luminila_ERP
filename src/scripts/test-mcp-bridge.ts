@@ -1018,6 +1018,7 @@ const B_OWNED_FILES = [
     'mcp/gemini-config.example.json',
     'mcp/README.md',
     'mcp/fixtures/fake-mcp-server.mjs',
+    'package.json',
 ];
 
 const SECRET_SHAPE_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
@@ -1210,4 +1211,36 @@ test('verify-mcp-live gating: SKIP exit 0 by default, LIVE_CHECK_BLOCKED exit 3 
     const envFlagBlocked = await runVerify([], { ...unreachableEnv, LUMINILA_MCP_REQUIRE_LIVE: '1' });
     assert.equal(envFlagBlocked.code, 3, envFlagBlocked.stderr);
     assert.ok(envFlagBlocked.stdout.includes('LIVE_CHECK_BLOCKED:'), envFlagBlocked.stdout);
+});
+
+// ---------------------------------------------------------------------------
+// B-s4: package.json scripts
+// ---------------------------------------------------------------------------
+
+test('package.json has exact test:mcp, verify:mcp and appended test suffix', () => {
+    const pkg = JSON.parse(readFileSync(PACKAGE_JSON_PATH, 'utf8')) as {
+        scripts?: Record<string, string>;
+    };
+    const scripts = pkg.scripts ?? {};
+    assert.equal(
+        scripts['test:mcp'],
+        'tsx src/scripts/test-mcp-server.ts && tsx src/scripts/test-mcp-bridge.ts'
+    );
+    assert.equal(scripts['verify:mcp'], 'tsx src/scripts/verify-mcp-live.ts');
+    assert.equal(
+        scripts.test?.endsWith(
+            ' && tsx src/scripts/test-mcp-server.ts && tsx src/scripts/test-mcp-bridge.ts'
+        ),
+        true
+    );
+    assert.equal(
+        scripts.test?.includes(
+            'tsx src/scripts/test-cross-feature-integrity.ts && tsx src/scripts/test-mcp-server.ts && tsx src/scripts/test-mcp-bridge.ts'
+        ),
+        true
+    );
+    // Existing scripts and dependency blocks remain intact.
+    assert.equal(typeof scripts.dev, 'string');
+    assert.equal(typeof scripts.typecheck, 'string');
+    assert.equal(typeof scripts.lint, 'string');
 });
