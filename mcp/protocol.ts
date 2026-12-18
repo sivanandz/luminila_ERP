@@ -16,7 +16,9 @@ export type EffectiveVersion = (typeof SUPPORTED_VERSIONS)[number];
 export const MAX_LINE_BYTES = 1_048_576;
 
 const META_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion';
+const META_CAPABILITIES_KEY = 'io.modelcontextprotocol/clientCapabilities';
 const LEGACY_META_VERSION_KEY = 'protocolVersion';
+const LEGACY_META_CAPABILITIES_KEY = 'clientCapabilities';
 const TIMEOUT = Symbol('mcp-timeout');
 
 const TOOL_TIMEOUT_TEXT = 'Tool execution timed out.';
@@ -228,6 +230,14 @@ export function createMcpHandler(deps: McpHandlerDeps): {
                 return respondError(id, invalidParamsError());
             }
             meta = params._meta;
+            const capabilitiesInvalid =
+                (Object.prototype.hasOwnProperty.call(meta, META_CAPABILITIES_KEY) &&
+                    !isPlainObject(meta[META_CAPABILITIES_KEY])) ||
+                (Object.prototype.hasOwnProperty.call(meta, LEGACY_META_CAPABILITIES_KEY) &&
+                    !isPlainObject(meta[LEGACY_META_CAPABILITIES_KEY]));
+            if (capabilitiesInvalid) {
+                return respondError(id, invalidParamsError());
+            }
         }
 
         try {
@@ -296,8 +306,8 @@ export function createMcpHandler(deps: McpHandlerDeps): {
                     } else {
                         return respondError(id, missingVersionError());
                     }
-                    // `clientCapabilities` (namespaced or legacy) is accepted
-                    // as metadata only and never used for authorization.
+                    // Client capabilities were validated as objects above;
+                    // they are metadata only and never used for authorization.
                     if (method === 'tools/list') {
                         let loaded: unknown;
                         try {
