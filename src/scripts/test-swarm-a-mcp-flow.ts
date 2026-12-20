@@ -36,6 +36,7 @@ const EXAMPLE_CONFIG_PATH = path.join(REPO_ROOT, 'mcp', 'gemini-config.example.j
 const PACKAGE_JSON_PATH = path.join(REPO_ROOT, 'package.json');
 
 const MIN_ACCOUNT = 'fixture-admin@swarm.invalid';
+const CONTRACT_MAX_LINE_BYTES = 1_048_576;
 const SERVER_INFO = { name: 'luminila-mcp', version: '1.0.0' };
 const CAPABILITIES = { tools: { listChanged: false } };
 const BACKEND_UNAVAILABLE = 'The data store is unavailable. Check the MCP server configuration and try again.';
@@ -517,6 +518,7 @@ function assertResultError(response: Record<string, unknown>, id: number | strin
 
 test('swarm-a: real launcher full stdio protocol session (PB-env-free, foreign cwd)', async () => {
     assert.equal(BACKEND_UNAVAILABLE_TEXT, BACKEND_UNAVAILABLE);
+    assert.equal(MAX_LINE_BYTES, CONTRACT_MAX_LINE_BYTES, '[swarm-a] line cap must match contract 1 MiB');
     const session = startLauncherSession({ cwd: os.tmpdir(), env: minimalLauncherEnv() });
     const consumedIds: Array<number | string | null> = [];
     let nextId = 1;
@@ -762,6 +764,17 @@ test('swarm-a: real launcher full stdio protocol session (PB-env-free, foreign c
         assert.equal(listFromHandshake.result?.resultType, 'complete');
         assertDescriptorList(listFromHandshake.result?.tools, READ_TOOLS, 'full');
 
+        // A line one byte over the 1 MiB cap emits one MESSAGE_TOO_LARGE and resynchronizes.
+        session.sendRaw(`${'x'.repeat(CONTRACT_MAX_LINE_BYTES + 1)}\n`);
+        const tooLarge = await consume('over-cap line', null);
+        assert.deepEqual(tooLarge.error, {
+            code: -32600,
+            message: 'Message too large.',
+            data: { code: 'MESSAGE_TOO_LARGE', maxBytes: CONTRACT_MAX_LINE_BYTES },
+        });
+        const afterTooLarge = await rpcCall('ping');
+        assert.deepEqual(afterTooLarge.result, {});
+
         // Final pending buffer at EOF: exact MAX_LINE_BYTES line ending in CR with no LF.
         const finalId = nextId;
         nextId += 1;
@@ -771,7 +784,7 @@ test('swarm-a: real launcher full stdio protocol session (PB-env-free, foreign c
             method: 'ping',
             params: { pad: '' },
         });
-        const padLength = MAX_LINE_BYTES - Buffer.byteLength(skeleton, 'utf8');
+        const padLength = CONTRACT_MAX_LINE_BYTES - Buffer.byteLength(skeleton, 'utf8');
         assert.ok(padLength > 200);
         const exactMaxLine = JSON.stringify({
             jsonrpc: '2.0',
@@ -779,7 +792,7 @@ test('swarm-a: real launcher full stdio protocol session (PB-env-free, foreign c
             method: 'ping',
             params: { pad: 'x'.repeat(padLength) },
         });
-        assert.equal(Buffer.byteLength(exactMaxLine, 'utf8'), MAX_LINE_BYTES);
+        assert.equal(Buffer.byteLength(exactMaxLine, 'utf8'), CONTRACT_MAX_LINE_BYTES);
         session.sendRaw(`${exactMaxLine}\r`);
         session.end();
         const finalLine = await consume('EOF pending exact-MAX CR line', finalId);
