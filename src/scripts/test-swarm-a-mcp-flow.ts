@@ -1419,6 +1419,33 @@ test('swarm-a: handler + runtime gating matrix across all four profile/writes st
         assert.equal(createClientCalls.length, 0);
         assert.equal(calls.length, 0);
 
+        // confirm is stripped before the 20,000-char cap: exactly 20,000 clean
+        // chars plus confirm reaches zod (INVALID_ARGUMENTS), 20,001 is rejected
+        // as ARGUMENTS_TOO_LARGE before any client creation.
+        const skeletonLength = JSON.stringify({ name: '', phone: '+919999900002' }).length;
+        const padLength = 20000 - skeletonLength;
+        const atCapName = 'a'.repeat(padLength);
+        const cleanAtCap = JSON.stringify({ name: atCapName, phone: '+919999900002' });
+        assert.equal(cleanAtCap.length, 20000);
+        const atCapArgs = { name: atCapName, phone: '+919999900002', confirm: true };
+        assert.ok(JSON.stringify(atCapArgs).length > 20000);
+        const atCapResponse = await callToolRpc(handler, 24, 'create_customer', atCapArgs);
+        assert.equal(atCapResponse.error?.code, -32602);
+        assert.equal(atCapResponse.error?.message, 'Invalid arguments.');
+        assert.equal((atCapResponse.error?.data as Record<string, unknown>).code, 'INVALID_ARGUMENTS');
+        const overCapResponse = await callToolRpc(handler, 25, 'create_customer', {
+            name: 'a'.repeat(padLength + 1),
+            phone: '+919999900002',
+            confirm: true,
+        });
+        assert.deepEqual(overCapResponse.error, {
+            code: -32602,
+            message: 'Tool arguments are too large.',
+            data: { code: 'ARGUMENTS_TOO_LARGE', maxChars: 20000 },
+        });
+        assert.equal(createClientCalls.length, 0);
+        assert.equal(calls.length, 0);
+
         // Confirmed write succeeds once, with bound tenant/actor context.
         const created = await callToolRpc(handler, 22, 'create_customer', {
             name: 'Swarm A Customer',
