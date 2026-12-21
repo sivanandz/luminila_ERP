@@ -670,6 +670,28 @@ test('swarm-b: version handshake transitions and _meta contract edges', async ()
         _meta: { 'io.modelcontextprotocol/clientCapabilities': {} },
     });
     assert.deepEqual(capsWithoutVersion.error, ERR_MISSING_VERSION);
+
+    // Namespaced clientCapabilities win over the legacy key in both directions.
+    const nsCapsValidLegacyCapsMalformed = await rpc(fresh, 41, 'tools/list', {
+        _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': {},
+            clientCapabilities: 'BAD',
+        },
+    });
+    assert.equal((nsCapsValidLegacyCapsMalformed.result as Record<string, unknown>).resultType, 'complete');
+    const nsCapsMalformedLegacyCapsValid = await rpc(fresh, 42, 'tools/list', {
+        _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': 'BAD',
+            clientCapabilities: {},
+        },
+    });
+    assert.deepEqual(nsCapsMalformedLegacyCapsValid.error, ERR_INVALID_PARAMS);
+    const legacyCapsMalformedOnly = await rpc(fresh, 43, 'tools/list', {
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2025-11-25', clientCapabilities: [] },
+    });
+    assert.deepEqual(legacyCapsMalformedOnly.error, ERR_INVALID_PARAMS);
     const nestedCaps = await rpc(fresh, 5, 'tools/list', meta('2026-07-28', { roots: { listChanged: true }, sampling: null, nested: [1, 'x'] }));
     assert.equal((nestedCaps.result as Record<string, unknown>).resultType, 'complete');
 
