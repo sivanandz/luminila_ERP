@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "luminila": {
+      "command": "node",
+      "args": ["<ABS_REPO_PATH>/mcp/launcher.mjs"],
+      "env": {
+        "PB_URL": "http://127.0.0.1:8090",
+        "ACCOUNT_EMAIL": "<set-your-account-email>",
+        "POCKETBASE_SUPERUSER_EMAIL": "<set-superuser-email>",
+        "POCKETBASE_SUPERUSER_PASSWORD": "<set-superuser-password>",
+        "LUMINILA_MCP_PROFILE": "analyst",
+        "LUMINILA_MCP_ENABLE_WRITES": "0",
+        "LUMINILA_MCP_ACTOR": "mcp-client"
+      }
+    }
+  }
+}
