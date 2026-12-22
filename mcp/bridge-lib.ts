@@ -321,7 +321,10 @@ export function buildConfigOutput(repoRoot: string, env: NodeJS.ProcessEnv): {
         };
     };
 } {
-    const pbUrl = pickEnv(env, 'PB_URL') || DEFAULT_PB_URL;
+    const pbUrl =
+        pickEnv(env, 'PB_URL') ||
+        pickEnv(env, 'NEXT_PUBLIC_POCKETBASE_URL') ||
+        DEFAULT_PB_URL;
     const accountEmail =
         pickEnv(env, 'ACCOUNT_EMAIL') ||
         pickEnv(env, 'NEXT_PUBLIC_ACCOUNT_EMAIL') ||
@@ -397,6 +400,12 @@ function killProcessTree(child: ChildProcess): void {
             } catch {
                 // Fall through to the direct kill attempt below.
             }
+        } else {
+            try {
+                process.kill(-pid, 'SIGKILL');
+            } catch {
+                // Fall through to the direct kill attempt below.
+            }
         }
     }
     try {
@@ -433,6 +442,7 @@ export function runExchange(options: ExchangeOptions): Promise<ExchangeOutcome> 
                 stdio: ['pipe', 'pipe', 'pipe'],
                 shell: false,
                 windowsHide: true,
+                detached: process.platform !== 'win32',
             });
         } catch (error) {
             reject(

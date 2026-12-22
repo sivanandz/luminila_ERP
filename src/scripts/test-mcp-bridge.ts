@@ -1389,7 +1389,7 @@ test('package.json has exact test:mcp, verify:mcp and appended test suffix', () 
     );
     assert.equal(
         scripts.test?.includes(
-            'tsx src/scripts/test-cross-feature-integrity.ts && tsx src/scripts/test-mcp-server.ts && tsx src/scripts/test-mcp-bridge.ts'
+            'tsx src/scripts/test-cross-feature-integrity.ts && tsx src/scripts/test-swarm-a-mcp-flow.ts && tsx src/scripts/test-swarm-b-mcp-edges.ts && tsx src/scripts/test-mcp-server.ts && tsx src/scripts/test-mcp-bridge.ts'
         ),
         true
     );

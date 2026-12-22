@@ -77,6 +77,27 @@ async function logAiMutation(
     }
 }
 
+const orderNoteLocks = new Map<string, Promise<void>>();
+
+async function withOrderNoteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = orderNoteLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    const tail = previous.then(() => current, () => current);
+    orderNoteLocks.set(key, tail);
+    await previous.catch(() => {});
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (orderNoteLocks.get(key) === tail) {
+            orderNoteLocks.delete(key);
+        }
+    }
+}
+
 export const writeTools: AiTool[] = [
     {
         name: 'create_customer',
@@ -201,39 +222,41 @@ export const writeTools: AiTool[] = [
             let orderId = '';
 
             // `internal_notes` is a text column, so appending is a read-modify-
-            // write. Re-read immediately before each attempt and verify the
-            // marker landed; retry (bounded) when another turn replaced the
-            // value in between (AI-3).
-            for (let attempt = 0; attempt < 3; attempt += 1) {
-                const order = await findFirstRecord(
-                    context.client,
-                    'sales_orders',
-                    `order_number = "${escapeFilterValue(args.orderNumber)}"`,
-                    context.accountEmail
-                );
-                if (!order) throw new Error(`No sales order found with number ${args.orderNumber}.`);
+            // write. Serialize concurrent appends per tenant+order, re-read
+            // immediately before each attempt, and verify the marker landed.
+            const lockKey = `${context.accountEmail.toLowerCase()}\0${args.orderNumber}`;
+            await withOrderNoteLock(lockKey, async () => {
+                for (let attempt = 0; attempt < 3; attempt += 1) {
+                    const order = await findFirstRecord(
+                        context.client,
+                        'sales_orders',
+                        `order_number = "${escapeFilterValue(args.orderNumber)}"`,
+                        context.accountEmail
+                    );
+                    if (!order) throw new Error(`No sales order found with number ${args.orderNumber}.`);
 
-                const record = order as Record<string, unknown>;
-                const current = asText(record.internal_notes);
-                if (current.includes(marker)) {
-                    // A previous attempt already landed (possibly followed by a
-                    // concurrent append); do not add the note twice.
-                    orderId = asText(record.id);
-                    break;
+                    const record = order as Record<string, unknown>;
+                    const current = asText(record.internal_notes);
+                    if (current.includes(marker)) {
+                        // A previous attempt already landed (possibly followed by a
+                        // concurrent append); do not add the note twice.
+                        orderId = asText(record.id);
+                        break;
+                    }
+                    const next = `${current ? `${current}\n` : ''}${marker}`;
+                    if (next.length > 100_000) {
+                        throw new Error('This order already carries an excessive amount of internal notes; edit the order notes manually.');
+                    }
+                    await context.client.collection('sales_orders').update(asText(record.id), { internal_notes: next });
+                    const verified = (await context.client
+                        .collection('sales_orders')
+                        .getOne(asText(record.id))) as Record<string, unknown>;
+                    if (asText(verified.internal_notes).includes(marker)) {
+                        orderId = asText(record.id);
+                        break;
+                    }
                 }
-                const next = `${current ? `${current}\n` : ''}${marker}`;
-                if (next.length > 100_000) {
-                    throw new Error('This order already carries an excessive amount of internal notes; edit the order notes manually.');
-                }
-                await context.client.collection('sales_orders').update(asText(record.id), { internal_notes: next });
-                const verified = (await context.client
-                    .collection('sales_orders')
-                    .getOne(asText(record.id))) as Record<string, unknown>;
-                if (asText(verified.internal_notes).includes(marker)) {
-                    orderId = asText(record.id);
-                    break;
-                }
-            }
+            });
             if (!orderId) {
                 throw new Error('The order notes changed while this note was being appended; please retry.');
             }

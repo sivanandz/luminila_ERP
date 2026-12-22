@@ -2204,10 +2204,15 @@ test('stdio loop: exact MAX_LINE_BYTES CRLF accepted when CR/LF split across std
         child.stdin.write(`${requestLine(23, 'ping')}\n`);
         await waitUntil(() => stdout.includes('"id":23'), 30000);
         child.stdin.end();
+        let closeTimer: ReturnType<typeof setTimeout> | undefined;
         const result = await Promise.race([
             closed,
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('close timeout')), 90000)),
-        ]);
+            new Promise<never>((_, reject) => {
+                closeTimer = setTimeout(() => reject(new Error('close timeout')), 90000);
+            }),
+        ]).finally(() => {
+            if (closeTimer !== undefined) clearTimeout(closeTimer);
+        });
         assert.equal(result.code, 0, `stderr=${stderr}`);
         const lines = stdout
             .split(/\r?\n/)

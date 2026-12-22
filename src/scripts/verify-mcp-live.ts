@@ -296,24 +296,23 @@ async function cleanupSwarmRows(stage: 'startup' | 'finally'): Promise<number> {
         stage === 'finally' ? trackedIds(collection) : [];
 
     const step = async (collection: string, field: string): Promise<void> => {
+        const ids = new Set<string>(trackedFor(collection));
         try {
-            const found = await markerIds(collection, field);
-            failures += await deleteIds(collection, [...trackedFor(collection), ...found], stage);
+            for (const id of await markerIds(collection, field)) ids.add(id);
         } catch {
             failures += 1;
             console.log(`CLEANUP_QUERY_FAILED ${stage} ${collection}`);
         }
+        failures += await deleteIds(collection, Array.from(ids), stage);
     };
 
     // 1. activity_logs
     await step('activity_logs', 'description');
 
     // 2. sales_order_items (marker + linked orders/products/variants)
+    const itemIds = new Set<string>(trackedFor('sales_order_items'));
     try {
-        const itemIds = new Set<string>([
-            ...trackedFor('sales_order_items'),
-            ...(await markerIds('sales_order_items', 'description')),
-        ]);
+        for (const id of await markerIds('sales_order_items', 'description')) itemIds.add(id);
         const linked: Array<{ field: string; ids: string[] }> = [
             { field: 'order', ids: await markerIds('sales_orders', 'order_number') },
             { field: 'product', ids: await markerIds('products', 'sku') },
@@ -329,11 +328,11 @@ async function cleanupSwarmRows(stage: 'startup' | 'finally'): Promise<number> {
                 for (const row of rows) itemIds.add(String(row.id));
             }
         }
-        failures += await deleteIds('sales_order_items', Array.from(itemIds), stage);
     } catch {
         failures += 1;
         console.log(`CLEANUP_QUERY_FAILED ${stage} sales_order_items`);
     }
+    failures += await deleteIds('sales_order_items', Array.from(itemIds), stage);
 
     // 3-10.
     await step('sales_orders', 'order_number');
@@ -722,6 +721,9 @@ function spawnRawSession(options: RawSessionOptions): RawSession {
         spawnFailed = true;
         rejectPending();
     });
+    child.stdin?.on('error', () => {
+        rejectPending();
+    });
     child.stdout?.on('data', (chunk: Buffer) => {
         const text = chunk.toString('utf8');
         stdoutText += text;
@@ -775,8 +777,8 @@ function spawnRawSession(options: RawSessionOptions): RawSession {
         const message: Record<string, unknown> = { jsonrpc: '2.0', id, method };
         if (params !== undefined) message.params = params;
         return new Promise((resolve, reject) => {
-            if (spawnFailed) {
-                reject(new Error('raw session spawn failed'));
+            if (spawnFailed || exited) {
+                reject(new Error(spawnFailed ? 'raw session spawn failed' : 'raw session exited'));
                 return;
             }
             const timer = setTimeout(() => {
