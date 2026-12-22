@@ -52,10 +52,6 @@ interface OrderResponse {
 }
 
 async function main() {
-    if (!process.env.CUSTOMER_SESSION_SECRET && !process.env.JWT_SECRET) {
-        throw new Error('CUSTOMER_SESSION_SECRET missing from .env.local — the route would 401 every submit');
-    }
-
     // --- Fixture: a dedicated tenant product with one variant, and a customer session token.
     const su = new PocketBase(PB_URL);
     try {
@@ -65,6 +61,10 @@ async function main() {
     } catch {
         console.log(`  [SKIPPED] PocketBase is not available on ${PB_URL} with test credentials. Skipping live integration tests.`);
         return;
+    }
+
+    if (!process.env.CUSTOMER_SESSION_SECRET && !process.env.JWT_SECRET) {
+        throw new Error('CUSTOMER_SESSION_SECRET missing from .env.local — the route would 401 every submit');
     }
 
     // Pre-clean leftover fixtures from earlier failed runs: a stale customer
