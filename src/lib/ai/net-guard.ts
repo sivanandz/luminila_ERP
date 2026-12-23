@@ -163,7 +163,7 @@ export function isBlockedAiHost(hostname: string, port?: string): boolean {
     const numericPort = Number(port || '');
     if (Number.isFinite(numericPort)) {
         if (numericPort >= 8090 && numericPort <= 8199) return true;
-        if (numericPort === 21465 || numericPort === 3210) return true;
+        if (numericPort === 21465 || numericPort === 3210 || numericPort === 3211) return true;
     }
 
     // Any host containing a colon is an IPv6 literal (zone ids included), so

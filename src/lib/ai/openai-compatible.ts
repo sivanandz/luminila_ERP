@@ -177,7 +177,7 @@ function assertHttpUrl(url: string): string {
     // own ports stay blocked.
     const loopback = isLoopbackAiHost(parsed.hostname);
     const port = Number(parsed.port || (parsed.protocol === 'http:' ? '80' : '443'));
-    const appPort = (port >= 8090 && port <= 8199) || port === 21465 || port === 3210 || port === 3000 || port === 3001;
+    const appPort = (port >= 8090 && port <= 8199) || port === 21465 || port === 3210 || port === 3211 || port === 3000 || port === 3001;
     if (isBlockedAiHost(parsed.hostname, parsed.port) && (!loopback || appPort)) {
         throw new AiProviderError('The provider base URL points at a private or internal address.', {
             code: 'invalid_provider_url',

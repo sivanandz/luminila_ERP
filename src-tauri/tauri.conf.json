@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "identifier": "com.zennila.luminila",
   "build": {
-    "frontendDist": "http://127.0.0.1:3210",
-    "devUrl": "http://127.0.0.1:3210",
+    "frontendDist": "http://127.0.0.1:3211",
+    "devUrl": "http://localhost:3000",
     "beforeBuildCommand": "npm run build:desktop"
   },
   "app": {

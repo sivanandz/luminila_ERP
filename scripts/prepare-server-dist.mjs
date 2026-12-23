@@ -52,4 +52,18 @@ if (!fs.existsSync(entry)) {
     fail('server-dist/server.js was not produced.');
 }
 
+// Preserve Next's generated standalone configuration, but route the desktop
+// entry through the shell-owned listener. Fail the build if Next changes its
+// generated entry rather than accidentally packaging an ordinary TCP server.
+const generated = fs.readFileSync(entry, 'utf8');
+const startImport = "require('next/dist/server/lib/start-server')";
+if (generated.split(startImport).length !== 2) {
+    fail('Unsupported Next standalone launcher: expected one start-server import.');
+}
+fs.copyFileSync(new URL('./desktop-next.cjs', import.meta.url), path.join(target, 'desktop-next.cjs'));
+fs.writeFileSync(
+    path.join(target, 'desktop.js'),
+    generated.replace(startImport, "require('./desktop-next.cjs')"),
+);
+
 console.log(`[prepare-server-dist] ready: ${target}`);
