@@ -325,10 +325,17 @@ export async function restoreFromBackup(file: File): Promise<RestoreBackupResult
 
         const recordError = (table: string, id: string | undefined, error: unknown) => {
             if (errors.length >= MAX_REPORTED_ERRORS) return;
+            // PocketBase returns a generic "Failed to create record." when a
+            // SQLite trigger aborts the write and the trigger text only reaches
+            // the API logs. Restore bypasses the readable-message hook, so name
+            // the known cause here (1795900000_credit_note_return_allowance).
+            const hint = table === 'credit_note_items'
+                ? ' (a returned quantity may exceed the invoiced line quantity)'
+                : '';
             errors.push({
                 table,
                 ...(id ? { id } : {}),
-                error: error instanceof Error ? error.message : String(error),
+                error: (error instanceof Error ? error.message : String(error)) + hint,
             });
         };
 

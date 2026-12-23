@@ -12,6 +12,10 @@
  *   siblings plus itself exceed the invoiced line quantity.
  * - credit_notes_reactivate_cap: a cancelled note releases allowance, so
  *   un-cancelling it must re-check the cap of its items.
+ * - credit_notes_cancel_guard: only a pending note may be cancelled. An
+ *   approved note has already moved stock (restock/quarantine) and may have
+ *   paid out a refund, so cancelling it would release its allowance while the
+ *   effects remain. The UI helper refuses this; REST did not.
  *
  * The hook stays as the readable-message layer: trigger errors surface as a
  * generic "Failed to create record." with the detail only in the API logs.
@@ -78,8 +82,17 @@ migrate((app) => {
       );
     END
   `).execute();
+
+  app.db().newQuery(`
+    CREATE TRIGGER IF NOT EXISTS credit_notes_cancel_guard
+    BEFORE UPDATE OF status ON credit_notes
+    WHEN OLD.status != 'cancelled' AND NEW.status = 'cancelled' AND OLD.status != 'pending'
+    BEGIN
+      SELECT RAISE(ABORT, 'Only a pending credit note can be cancelled.');
+    END
+  `).execute();
 }, (app) => {
-  for (const name of ['credit_note_items_cap_insert', 'credit_note_items_cap_update', 'credit_notes_reactivate_cap']) {
+  for (const name of ['credit_note_items_cap_insert', 'credit_note_items_cap_update', 'credit_notes_reactivate_cap', 'credit_notes_cancel_guard']) {
     app.db().newQuery(`DROP TRIGGER IF EXISTS ${name}`).execute();
   }
 });

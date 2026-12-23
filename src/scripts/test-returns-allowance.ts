@@ -45,19 +45,20 @@ const settlementClaimId = (noteId: string) => claimId('cna', `settlement:${noteI
 
 console.log('returns-allowance');
 
-test('the migration installs the three cap triggers', () => {
+test('the migration installs the cap and cancel-guard triggers', () => {
     assert.ok(existsSync(join(root, MIGRATION)), `${MIGRATION} exists`);
     const sql = read(MIGRATION);
     for (const trigger of [
         'credit_note_items_cap_insert',
         'credit_note_items_cap_update',
         'credit_notes_reactivate_cap',
+        'credit_notes_cancel_guard',
     ]) {
         assert.match(sql, new RegExp(`CREATE TRIGGER IF NOT EXISTS ${trigger}`), trigger);
         assert.match(sql, new RegExp(`DROP TRIGGER IF EXISTS \\$\\{name\\}`), 'down drops by name');
         assert.match(sql, new RegExp(`'${trigger}'`), `down lists ${trigger}`);
     }
-    assert.equal(sql.match(/app\.db\(\)\.newQuery\(`[\s\S]*?CREATE TRIGGER/g)?.length, 3, 'three CREATE TRIGGER statements');
+    assert.equal(sql.match(/app\.db\(\)\.newQuery\(`[\s\S]*?CREATE TRIGGER/g)?.length, 4, 'four CREATE TRIGGER statements');
 });
 
 test('the cap SQL sums non-cancelled siblings against the invoiced line', () => {
@@ -72,6 +73,8 @@ test('the cap SQL sums non-cancelled siblings against the invoiced line', () => 
     assert.match(sql, /SELECT COALESCE\(quantity, 0\) FROM invoice_items WHERE id = NEW\.original_invoice_item/);
     assert.match(sql, /ci\.id != NEW\.id/, 'update excludes the edited row itself');
     assert.match(sql, /OLD\.status = 'cancelled' AND NEW\.status != 'cancelled'/, 'reactivation is the guarded transition');
+    assert.match(sql, /OLD\.status != 'cancelled' AND NEW\.status = 'cancelled' AND OLD\.status != 'pending'/, 'only a pending note may be cancelled');
+    assert.match(sql, /RAISE\(ABORT, 'Only a pending credit note can be cancelled\.'\)/);
 });
 
 test('the migration follows the repo migrate() style', () => {
