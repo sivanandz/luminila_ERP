@@ -134,7 +134,7 @@ async function main(): Promise<void> {
     }
     for (const [name, permissions] of Object.entries({
         Manager: { settings: ['read'], products: ['create'] },
-        'Custom Clerk': { settings: ['read', 'update'] },
+        'Custom Clerk': { settings: ['read', 'update'], products: ['update'] },
     })) {
         const reply = await api(recordPath('roles', roleId[name]), {
             method: 'PATCH', token: superuser, body: { permissions },
@@ -226,6 +226,31 @@ async function main(): Promise<void> {
             }
         });
     }
+    await test('bundle definition writes require a tenant product grant', async () => {
+        const base = await minimalRecord('products', A);
+        const seed = await create('products', base);
+        assert.equal(seed.status, 200);
+        const path = recordPath('products', pbId(seed.data.id));
+        const definition = { is_bundle: true, bundle_items: [] };
+        try {
+            for (const persona of ['owner', 'admin', 'manager', 'staff', 'custom', 'viewer', 'norole', 'adminB']) {
+                const token = tokens[persona];
+                const created = await create('products', { ...(await minimalRecord('products', A)), ...definition }, token);
+                if (ok(created)) await remove('products', pbId(created.data.id));
+                assert.equal(ok(created), ['owner', 'admin', 'manager'].includes(persona), `${persona}: bundle create ${created.status}`);
+
+                for (const body of [definition, { bundle_items: [] }, { is_bundle: false }]) {
+                    const updated = await api(path, { method: 'PATCH', token, body });
+                    assert.equal(ok(updated), ['owner', 'admin', 'custom'].includes(persona), `${persona}: bundle update ${updated.status}`);
+                }
+            }
+            const updated = await api(path, { method: 'PATCH', token: tokens.staff, body: { name: 'Ordinary product edit' } });
+            assert.equal(updated.status, 200, 'ordinary updates retain their existing product rule');
+        } finally {
+            await remove('products', pbId(seed.data.id));
+        }
+    });
+
     const snapshot = process.env.PB_RULES_SNAPSHOT === '1';
     const matrix: Record<string, Record<string, string>> = {};
 

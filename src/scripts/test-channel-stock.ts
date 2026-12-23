@@ -125,6 +125,58 @@ class FakeDb implements StockDb {
 async function main() {
     console.log('channel-stock');
 
+    const bundleId = 'prod00000000001';
+    const componentId = 'prod00000000002';
+    const variantId = 'var000000000002';
+    const bundleLines = [{ productId: bundleId, quantity: 2 }];
+    const bundleOptions = { accountEmail: TENANT, channel: 'storefront', referenceId: 'bundle-order' } as const;
+    const bundleDb = (items: unknown) => {
+        const db = new FakeDb()
+            .addProduct(bundleId, 0, { is_bundle: true, bundle_items: items })
+            .addProduct(componentId, 10)
+            .addVariant(variantId, componentId, 10);
+        db.variants.get(variantId)!.account_email = TENANT;
+        return db;
+    };
+    const component = { product_id: componentId, variant_id: variantId, quantity: 2 };
+
+    await test('bundle sales deduct and ledger the number of component units', async () => {
+        const db = bundleDb([component, { product_id: componentId, quantity: 1 }]);
+        const availability = await assertStockAvailable(db, bundleLines, bundleOptions);
+        assert.equal(availability.targets[0]?.quantity, 6);
+        await applyChannelStock(db, bundleLines, bundleOptions);
+        assert.equal(db.variants.get(variantId)?.stock_level, 4);
+        assert.deepEqual(db.movements.map((move) => move.quantity), [-6]);
+    });
+
+    await test('invalid stored bundle quantities and missing components fail before stock writes', async () => {
+        for (const items of [
+            [], null, [null],
+            ...[-1, 0, 0.5, '2', undefined, Infinity, Number.MAX_SAFE_INTEGER].map(
+                (quantity) => [component, { ...component, quantity }]
+            ),
+            [component, { ...component, variant_id: 'var000000000003' }],
+        ]) {
+            const db = bundleDb(items);
+            await assert.rejects(() => assertStockAvailable(db, bundleLines, bundleOptions));
+            await assert.rejects(() => applyChannelStock(db, bundleLines, bundleOptions));
+            assert.equal(db.variants.get(variantId)?.stock_level, 10);
+            assert.equal(db.movements.length, 0);
+        }
+    });
+
+    await test('bundle components must belong to the referenced product and tenant', async () => {
+        const mismatched = bundleDb([{ ...component, product_id: bundleId }]);
+        await assert.rejects(() => assertStockAvailable(mismatched, bundleLines, bundleOptions), VariantMismatchError);
+        for (const key of ['products', 'variants'] as const) {
+            const db = bundleDb([component]);
+            db[key].get(key === 'products' ? componentId : variantId)!.account_email = 'other@example.com';
+            await assert.rejects(() => applyChannelStock(db, bundleLines, bundleOptions), StockTenantMismatchError);
+            assert.equal(db.variants.get(variantId)?.stock_level, 10);
+            assert.equal(db.movements.length, 0);
+        }
+    });
+
     await test('explicit variant resolves to itself', async () => {
         const db = new FakeDb().addProduct('prod00000000001', 5).addVariant('var000000000001', 'prod00000000001', 5);
         const [target] = await resolveStockTargets(db, [{ productId: 'prod00000000001', variantId: 'var000000000001', quantity: 1 }], { accountEmail: TENANT });

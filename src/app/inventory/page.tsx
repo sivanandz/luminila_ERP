@@ -773,6 +773,10 @@ function InventoryContent() {
             );
             const poRef = newProduct.po_reference.trim();
 
+            const existingProduct = isEditMode ? products.find((product) => product.id === editingProductId) : undefined;
+            const isBundle = Boolean(newProduct.is_bundle);
+            const bundleChanged = isBundle !== Boolean(existingProduct?.is_bundle)
+                || (isBundle && JSON.stringify(newProduct.bundle_items) !== JSON.stringify(existingProduct?.bundle_items));
             const productPayload: Omit<PbProduct, "id" | "created" | "updated"> = {
                 name: newProduct.name,
                 sku: newProduct.sku,
@@ -790,10 +794,14 @@ function InventoryContent() {
                 occasion: newProduct.occasion || '',
                 base_metal: newProduct.base_metal || '',
                 is_active: isEditMode
-                    ? products.find((product) => product.id === editingProductId)?.is_active !== false
+                    ? existingProduct?.is_active !== false
                     : false,
-                is_bundle: Boolean(newProduct.is_bundle),
-                bundle_items: (newProduct.is_bundle ? newProduct.bundle_items : []) as unknown as PbProduct["bundle_items"],
+                ...(bundleChanged
+                    ? {
+                        is_bundle: isBundle,
+                        bundle_items: (isBundle ? newProduct.bundle_items : []) as unknown as PbProduct["bundle_items"],
+                    }
+                    : {}),
             };
 
             let targetVariantId = "";
@@ -1052,7 +1060,7 @@ function InventoryContent() {
             occasion: product.occasion || "",
             base_metal: product.base_metal || "",
             is_bundle: Boolean(product.is_bundle),
-            bundle_items: product.bundle_items || [],
+            bundle_items: product.bundle_items?.map((item) => ({ ...item })) || [],
         });
         setEditingVariants([]);
         setIsEditMode(true);

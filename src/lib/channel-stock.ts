@@ -209,28 +209,52 @@ export async function resolveStockTargets(
             is_bundle?: boolean;
             bundle_items?: Array<{ variant_id?: string; product_id?: string; name?: string; quantity?: number }>;
         };
-        if (bundleProd.is_bundle && Array.isArray(bundleProd.bundle_items) && bundleProd.bundle_items.length > 0) {
+        if (bundleProd.is_bundle) {
+            const invalidBundle = () => new Error(`Invalid bundle configuration for product ${product.id}`);
+            if (!Array.isArray(bundleProd.bundle_items) || bundleProd.bundle_items.length === 0) {
+                throw invalidBundle();
+            }
             for (const comp of bundleProd.bundle_items) {
+                if (!comp || typeof comp.quantity !== 'number' || !Number.isSafeInteger(comp.quantity) || comp.quantity < 1) {
+                    throw invalidBundle();
+                }
+                const componentQuantity = quantity * comp.quantity;
+                if (!Number.isSafeInteger(componentQuantity)) throw invalidBundle();
+
                 let targetVariantId = comp.variant_id;
+                if (comp.product_id) assertId(comp.product_id, 'component product');
                 if (!targetVariantId && comp.product_id) {
-                    const vList = await db.collection('product_variants').getFullList<VariantRecord>({
+                    const variants = await db.collection('product_variants').getFullList<VariantRecord>({
                         filter: `product="${escapeFilter(comp.product_id)}"`,
-                        fields: 'id,stock_level',
-                    }).catch(() => [] as VariantRecord[]);
-                    if (vList?.[0]) targetVariantId = vList[0].id;
-                }
-                if (!targetVariantId) continue;
-                const compVariant = await db.collection('product_variants').getOne<VariantRecord>(targetVariantId).catch(() => null);
-                if (compVariant) {
-                    targets.push({
-                        kind: 'variant',
-                        id: compVariant.id,
-                        productId: comp.product_id || product.id,
-                        name: comp.name || name,
-                        quantity: quantity * (Number(comp.quantity) || 1),
-                        stockLevel: Number(compVariant.stock_level ?? 0),
+                        fields: 'id',
                     });
+                    targetVariantId = variants[0]?.id;
                 }
+                if (!targetVariantId) throw invalidBundle();
+                assertId(targetVariantId, 'component variant');
+                const compVariant = await db.collection('product_variants')
+                    .getOne<VariantRecord>(targetVariantId).catch(() => null);
+                if (!compVariant?.product || (comp.product_id && compVariant.product !== comp.product_id)) {
+                    throw new VariantMismatchError(comp.product_id || product.id, targetVariantId);
+                }
+                const componentProduct = await db.collection('products')
+                    .getOne<ProductRecord>(compVariant.product).catch(() => null);
+                if (!componentProduct) throw invalidBundle();
+                if (account.accountEmail && (
+                    componentProduct.account_email !== account.accountEmail ||
+                    compVariant.account_email !== account.accountEmail
+                )) {
+                    throw new StockTenantMismatchError(componentProduct.id);
+                }
+
+                targets.push({
+                    kind: 'variant',
+                    id: compVariant.id,
+                    productId: componentProduct.id,
+                    name: comp.name || name,
+                    quantity: componentQuantity,
+                    stockLevel: Number(compVariant.stock_level ?? 0),
+                });
             }
             continue;
         }
@@ -295,7 +319,11 @@ export async function resolveStockTargets(
         if (existing) existing.quantity += target.quantity;
         else merged.set(key, { ...target });
     }
-    return [...merged.values()];
+    const resolved = [...merged.values()];
+    if (resolved.some((target) => !Number.isSafeInteger(target.quantity))) {
+        throw new Error('Stock quantity exceeds the supported range');
+    }
+    return resolved;
 }
 
 /** Best-effort availability check callers run before writing any order rows. */
