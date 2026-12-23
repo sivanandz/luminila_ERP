@@ -31,6 +31,21 @@ function resolveDevSidecarSecret() {
 }
 
 const DEV_SIDECAR_SECRET = resolveDevSidecarSecret();
+// Separate from the browser-visible token. Persist across service restarts.
+function resolveDevCatalogGrantKey() {
+    const keyFile = path.join(ROOT_DIR, '.dev-wpp-catalog-key');
+    const configured = (process.env.WPP_CATALOG_GRANT_KEY || '').trim();
+    if (/^[0-9a-f]{64}$/.test(configured) && configured !== DEV_SIDECAR_SECRET) return configured;
+    try {
+        const stored = fs.readFileSync(keyFile, 'utf8').trim();
+        if (/^[0-9a-f]{64}$/.test(stored) && stored !== DEV_SIDECAR_SECRET) return stored;
+    } catch { /* first run */ }
+    const generated = require('node:crypto').randomBytes(32).toString('hex');
+    fs.writeFileSync(keyFile, generated, { mode: 0o600 });
+    return generated;
+}
+
+const DEV_CATALOG_GRANT_KEY = resolveDevCatalogGrantKey();
 const PB_DIR = path.join(ROOT_DIR, 'pocketbase');
 const PB_EXE = path.join(PB_DIR, process.platform === 'win32' ? 'pocketbase.exe' : 'pocketbase');
 const PB_DATA = path.join(PB_DIR, 'pb_data');
@@ -447,7 +462,7 @@ async function main() {
             const wppProc = spawn('node', ['server.js'], {
                 cwd: WPP_DIR,
                 stdio: ['ignore', 'pipe', 'pipe'],
-                env: { ...process.env, WPPCONNECT_PORT: '21465', WPPCONNECT_SECRET: DEV_SIDECAR_SECRET }
+                env: { ...process.env, WPPCONNECT_PORT: '21465', WPPCONNECT_SECRET: DEV_SIDECAR_SECRET, WPP_CATALOG_GRANT_KEY: DEV_CATALOG_GRANT_KEY }
             });
             children.push(wppProc);
             pipeOutput(wppProc, '[WPP]', MAGENTA);
@@ -471,13 +486,13 @@ async function main() {
                 // Server-side only: layout.tsx hands this to the browser at
                 // request time. A NEXT_PUBLIC_* value would be inlined into the
                 // client bundle and expose the sidecar token (WA-9).
-                env: { ...process.env, WPPCONNECT_SECRET: DEV_SIDECAR_SECRET }
+                env: { ...process.env, WPPCONNECT_SECRET: DEV_SIDECAR_SECRET, WPP_CATALOG_GRANT_KEY: DEV_CATALOG_GRANT_KEY }
             })
             : spawn(isWin ? 'npx.cmd' : 'npx', ['next', 'dev', '--webpack'], {
                 cwd: ROOT_DIR,
                 stdio: ['ignore', 'pipe', 'pipe'],
                 shell: isWin,
-                env: { ...process.env, WPPCONNECT_SECRET: DEV_SIDECAR_SECRET }
+                env: { ...process.env, WPPCONNECT_SECRET: DEV_SIDECAR_SECRET, WPP_CATALOG_GRANT_KEY: DEV_CATALOG_GRANT_KEY }
             });
         children.push(nextProc);
         pipeOutput(nextProc, '[NEXT]', CYAN);

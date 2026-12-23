@@ -204,6 +204,10 @@ backup only on the same disk is not a backup.
       STOP registration, and `TENANT_REGISTRY_KEY` is present so the gateway
       secrets stored by `/api/settings/secrets` are encrypted at rest.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:14d82f86819f6e6f2037e9729eb2a1adfc94d79416b5565e6ce41f1a8227741b -->
+
 ## 9. WhatsApp sidecar notes
 
 - Runs as `luminila-whatsapp`, `127.0.0.1:21465`, protected by
@@ -213,6 +217,15 @@ backup only on the same disk is not a backup.
   (`https://<machine>.<tailnet>.ts.net`).
 - Pair the WhatsApp session once over the tailnet (scan the QR from the ERP);
   the session data lives on the VPS and must be included in backups.
+- For catalog writes, generate a separate key with `openssl rand -hex 32` and set
+  `WPP_CATALOG_GRANT_KEY` in the private environment shared by Next and the
+  sidecar. Restart both services together. The browser must never receive this
+  key. Without it, catalog writes are disabled.
+- In opt-in multi-account mode, pair each tenant again after upgrading. New
+  profile names do not reuse old names because more than one tenant could
+  have shared an old name. Single-account deployments keep their existing profile.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## 10. Updating
 

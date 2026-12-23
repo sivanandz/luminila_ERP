@@ -79,6 +79,7 @@ fn spawn_next_server(app: &tauri::AppHandle) -> Result<Child, String> {
         .arg(&entry)
         .env("PORT", NEXT_SERVER_PORT.to_string())
         .env("HOSTNAME", "127.0.0.1")
+        .env("WPP_CATALOG_GRANT_KEY", catalog_grant_key())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -241,7 +242,56 @@ static SIDECAR_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[cfg(desktop)]
 fn sidecar_token() -> &'static str {
-    SIDECAR_TOKEN.get_or_init(generate_sidecar_token).as_str()
+    SIDECAR_TOKEN
+        .get_or_init(|| {
+            #[cfg(debug_assertions)]
+            if let Some(token) = dev_sidecar_setting("WPPCONNECT_SECRET", ".dev-wpp-secret", |s| s.len() >= 16) {
+                return token;
+            }
+            generate_sidecar_token()
+        })
+        .as_str()
+}
+
+#[cfg(all(desktop, debug_assertions))]
+fn dev_sidecar_setting(
+    variable: &str,
+    file: &str,
+    valid: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(file);
+    [
+        std::env::var(variable).unwrap_or_default(),
+        std::fs::read_to_string(path).unwrap_or_default(),
+    ]
+    .iter()
+    .map(|value| value.trim())
+    .find(|value| valid(value))
+    .map(str::to_owned)
+}
+
+/// Private key shared by the bundled Next server and the sidecar only.
+#[cfg(desktop)]
+fn catalog_grant_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        #[cfg(debug_assertions)]
+        if let Some(key) = dev_sidecar_setting("WPP_CATALOG_GRANT_KEY", ".dev-wpp-catalog-key", |s| {
+            s.len() == 64
+                && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && s != sidecar_token()
+        }) {
+            return key;
+        }
+
+        let mut bytes = [0u8; 32];
+        if !fill_os_random(&mut bytes) {
+            log::error!("OS randomness unavailable; WhatsApp catalog writes are disabled");
+            return String::new();
+        }
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    })
+    .as_str()
 }
 
 /// Origins allowed to receive the sidecar token: the bundled Next server, the
@@ -314,7 +364,8 @@ fn start_sidecar(app: &tauri::AppHandle) -> Result<(), String> {
         .shell()
         .sidecar("wppconnect-server")
         .map_err(|e| format!("Failed to create sidecar command: {}", e))?
-        .env("WPPCONNECT_SECRET", sidecar_token());
+        .env("WPPCONNECT_SECRET", sidecar_token())
+        .env("WPP_CATALOG_GRANT_KEY", catalog_grant_key());
 
     let (mut rx, child) = sidecar
         .spawn()
