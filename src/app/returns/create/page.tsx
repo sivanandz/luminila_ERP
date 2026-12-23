@@ -37,6 +37,7 @@ import { createReturnFromInvoice, type ReturnReason } from "@/lib/returns";
 import { pb, sanitizeFilter } from "@/lib/pocketbase";
 import { formatINR } from "@/lib/gst";
 import { toast } from "sonner";
+import { usePermissions } from "@/hooks/usePermissions";
 
 interface ReturnItem {
     invoice_item_id: string;
@@ -69,6 +70,10 @@ function CreateReturnContent() {
     const [reason, setReason] = useState<ReturnReason>("customer_request");
     const [notes, setNotes] = useState("");
     const [submitting, setSubmitting] = useState(false);
+    // Server-side writes re-check this (api/returns); the button state only
+    // spares a read-only user a guaranteed 403.
+    const { canCreate, isAdmin, loading: permissionsLoading } = usePermissions();
+    const canMutateReturns = !permissionsLoading && (isAdmin || canCreate("sales"));
 
     useEffect(() => {
         if (invoiceId) {
@@ -383,7 +388,7 @@ function CreateReturnContent() {
 
                                 <Button
                                     className="w-full"
-                                    disabled={selectedItems.length === 0 || submitting}
+                                    disabled={selectedItems.length === 0 || submitting || !canMutateReturns}
                                     onClick={handleSubmit}
                                 >
                                     <RotateCcw className="w-4 h-4 mr-2" />

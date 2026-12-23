@@ -56,6 +56,7 @@ import {
 } from "@/components/ui/select";
 import { listVariantsWithProduct } from "@/lib/products";
 import { toast } from "sonner";
+import { usePermissions } from "@/hooks/usePermissions";
 
 import {
     getCreditNote,
@@ -83,6 +84,10 @@ function CreditNoteDetailContent() {
     const searchParams = useSearchParams();
     const router = useRouter();
     const id = searchParams.get("id");
+    // Server-side writes re-check this (api/returns); hiding the buttons only
+    // keeps a read-only user from clicking into a guaranteed 403.
+    const { canUpdate, isAdmin, loading: permissionsLoading } = usePermissions();
+    const canMutateReturns = !permissionsLoading && (isAdmin || canUpdate("sales"));
 
     const [creditNote, setCreditNote] = useState<CreditNote | null>(null);
     const [loading, setLoading] = useState(true);
@@ -370,7 +375,7 @@ function CreditNoteDetailContent() {
                     </Button>
 
                     <div className="flex items-center gap-2">
-                        {creditNote.status === "pending" && (
+                        {creditNote.status === "pending" && canMutateReturns && (
                             <>
                                 <Button
                                     variant="outline"
@@ -390,7 +395,7 @@ function CreditNoteDetailContent() {
                                 </Button>
                             </>
                         )}
-                        {creditNote.status === "approved" && (
+                        {creditNote.status === "approved" && canMutateReturns && (
                             <>
                                 <Button
                                     className="bg-purple-600 hover:bg-purple-700 text-white gap-2 font-semibold shadow-sm"
