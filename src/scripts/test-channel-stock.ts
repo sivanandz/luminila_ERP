@@ -176,6 +176,63 @@ async function main() {
         );
     });
 
+    const bundleId = 'prod00000000010';
+    const componentProductId = 'prod00000000011';
+    const componentVariantId = 'var000000000011';
+    const bundleLine = [{ productId: bundleId, quantity: 2 }];
+    const bundleOptions = { accountEmail: TENANT, channel: 'storefront' as const, referenceId: 'ord123456789022' };
+
+    await test('authorized bundle components use their actual parent and deduct the combined quantity', async () => {
+        const db = new FakeDb()
+            .addProduct(bundleId, 0, {
+                is_bundle: true,
+                bundle_items: [
+                    { variant_id: componentVariantId, quantity: 2 },
+                    { product_id: componentProductId },
+                    { product_id: componentProductId, variant_id: componentVariantId },
+                ],
+            })
+            .addProduct(componentProductId, 0)
+            .addVariant(componentVariantId, componentProductId, 10);
+        const { targets } = await applyChannelStock(db, bundleLine, bundleOptions);
+        assert.equal(targets.length, 1);
+        assert.equal(targets[0].productId, componentProductId);
+        assert.equal(db.variants.get(componentVariantId)?.stock_level, 2);
+        assert.equal(db.movements.length, 1);
+        assert.equal(db.movements[0].quantity, -8);
+        assert.equal(db.movements[0].account_email, TENANT);
+    });
+
+    const validProductId = 'prod00000000012';
+    const validVariantId = 'var000000000012';
+    const bundleDenials = [
+        ['a direct component from another tenant', { variant_id: componentVariantId }, 'other@example.com', '', StockTenantMismatchError],
+        ['a product lookup from another tenant', { product_id: componentProductId }, 'other@example.com', '', StockTenantMismatchError],
+        ['a mismatched component pair', { product_id: validProductId, variant_id: componentVariantId }, TENANT, '', VariantMismatchError],
+        ['a component with an unowned parent', { variant_id: componentVariantId }, '', '', StockTenantMismatchError],
+        ['a component with a conflicting variant owner', { variant_id: componentVariantId }, TENANT, 'other@example.com', StockTenantMismatchError],
+    ] as const;
+
+    for (const [reason, component, parentOwner, variantOwner, expectedError] of bundleDenials) {
+        await test(`bundle rejects ${reason} without changing stock or ledger`, async () => {
+            const db = new FakeDb()
+                .addProduct(bundleId, 0, {
+                    is_bundle: true,
+                    bundle_items: [{ variant_id: validVariantId }, component],
+                })
+                .addProduct(validProductId, 0).addVariant(validVariantId, validProductId, 10)
+                .addProduct(componentProductId, 0, { account_email: parentOwner })
+                .addVariant(componentVariantId, componentProductId, 10);
+            db.variants.get(componentVariantId)!.account_email = variantOwner;
+
+            await assert.rejects(() => assertStockAvailable(db, bundleLine, bundleOptions), expectedError);
+            await assert.rejects(() => applyChannelStock(db, bundleLine, bundleOptions), expectedError);
+            assert.equal(db.variants.get(validVariantId)?.stock_level, 10);
+            assert.equal(db.variants.get(componentVariantId)?.stock_level, 10);
+            assert.equal(db.movements.length, 0);
+        });
+    }
+
     await test('availability reports shortages without writing', async () => {
         const db = new FakeDb().addProduct('prod00000000001', 0).addVariant('var000000000001', 'prod00000000001', 1);
         const result = await assertStockAvailable(db, [{ productId: 'prod00000000001', variantId: 'var000000000001', quantity: 3 }], { accountEmail: TENANT });

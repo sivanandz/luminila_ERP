@@ -212,25 +212,41 @@ export async function resolveStockTargets(
         if (bundleProd.is_bundle && Array.isArray(bundleProd.bundle_items) && bundleProd.bundle_items.length > 0) {
             for (const comp of bundleProd.bundle_items) {
                 let targetVariantId = comp.variant_id;
+                if (comp.product_id) assertId(comp.product_id, 'component product');
                 if (!targetVariantId && comp.product_id) {
-                    const vList = await db.collection('product_variants').getFullList<VariantRecord>({
+                    const variants = await db.collection('product_variants').getFullList<VariantRecord>({
                         filter: `product="${escapeFilter(comp.product_id)}"`,
-                        fields: 'id,stock_level',
-                    }).catch(() => [] as VariantRecord[]);
-                    if (vList?.[0]) targetVariantId = vList[0].id;
+                        fields: 'id',
+                    });
+                    targetVariantId = variants[0]?.id;
                 }
                 if (!targetVariantId) continue;
-                const compVariant = await db.collection('product_variants').getOne<VariantRecord>(targetVariantId).catch(() => null);
-                if (compVariant) {
-                    targets.push({
-                        kind: 'variant',
-                        id: compVariant.id,
-                        productId: comp.product_id || product.id,
-                        name: comp.name || name,
-                        quantity: quantity * (Number(comp.quantity) || 1),
-                        stockLevel: Number(compVariant.stock_level ?? 0),
-                    });
+
+                assertId(targetVariantId, 'component variant');
+                const variant = await db.collection('product_variants').getOne<VariantRecord>(targetVariantId);
+                if (comp.product_id && variant.product !== comp.product_id) {
+                    throw new VariantMismatchError(comp.product_id, variant.id);
                 }
+
+                // A privileged caller bypasses PocketBase rules. Authorize the
+                // actual parent of every component before collecting any writes.
+                assertId(variant.product, 'component parent product');
+                const parent = await db.collection('products').getOne<ProductRecord>(variant.product);
+                if (account.accountEmail && (
+                    parent.account_email !== account.accountEmail ||
+                    (variant.account_email && variant.account_email !== account.accountEmail)
+                )) {
+                    throw new StockTenantMismatchError(parent.id);
+                }
+
+                targets.push({
+                    kind: 'variant',
+                    id: variant.id,
+                    productId: parent.id,
+                    name: comp.name || name,
+                    quantity: quantity * (Number(comp.quantity) || 1),
+                    stockLevel: Number(variant.stock_level ?? 0),
+                });
             }
             continue;
         }
