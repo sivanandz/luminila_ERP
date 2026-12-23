@@ -149,6 +149,7 @@ import { AdminApprovalModal } from "@/components/whatsapp/AdminApprovalModal";
 import { MarqueeText } from "@/components/ui/marquee-text";
 import { getWhatsAppBinding, type WhatsAppBinding } from "@/lib/whatsapp-binding";
 import { useAuth } from "@/contexts/AuthContext";
+import { usePermissions } from "@/hooks/usePermissions";
 import { getChannelPrice } from "@/lib/channel-pricing";
 
 // --- Types ---
@@ -923,6 +924,8 @@ function MessageContent({ msg, onLoadMedia, onFindSimilar, chatMessages }: {
 
 export default function WhatsAppPage() {
     const { user } = useAuth();
+    const { canCreate, loading: permissionsLoading } = usePermissions();
+    const canCreateOrder = !permissionsLoading && canCreate("sales");
     const tenantSessionId = React.useMemo(
         // WA-3: the sidecar session is keyed by the tenant email, not the user id.
         () => getTenantWhatsAppSessionId(getCurrentTenantEmail() !== "default" ? getCurrentTenantEmail() : user?.email),
@@ -1894,7 +1897,7 @@ export default function WhatsAppPage() {
     };
 
     const handleCreateOrder = async () => {
-        if (!selectedChat || cart.length === 0) return;
+        if (!canCreateOrder || !selectedChat || cart.length === 0) return;
         setOrderLoading(true);
         try {
             const customerName = chats.find(c => c.id === selectedChat)?.name || "WhatsApp Customer";
@@ -2879,12 +2882,13 @@ _Your order will be confirmed and processed immediately upon successful payment.
             // WA-6: await the read. The old shape reset the busy state in
             // `finally` before `onload` ran, so a queued upload was invisible and
             // the same file could be sent twice.
-            const base64 = await new Promise<string>((resolve, reject) => {
+            const dataUri = await new Promise<string>((resolve, reject) => {
                 const reader = new FileReader();
-                reader.onload = () => resolve(String(reader.result || "").split(',')[1] || "");
+                reader.onload = () => resolve(String(reader.result || ""));
                 reader.onerror = () => reject(reader.error || new Error("Could not read the attachment"));
                 reader.readAsDataURL(attachmentFile);
             });
+            const base64 = dataUri.split(',')[1] || "";
             let success = false;
             const isImage = attachmentFile.type.startsWith('image/');
             const isVideo = attachmentFile.type.startsWith('video/');
@@ -2902,7 +2906,7 @@ _Your order will be confirmed and processed immediately upon successful payment.
                 // Native video bubble, not a document chip
                 success = await whatsappManager.sendVideo(
                     selectedChat,
-                    base64,
+                    dataUri,
                     attachmentFile.name,
                     replyText || undefined
                 );
@@ -2917,7 +2921,7 @@ _Your order will be confirmed and processed immediately upon successful payment.
             } else {
                 success = await whatsappManager.sendFile(
                     selectedChat,
-                    base64,
+                    dataUri,
                     attachmentFile.name,
                     replyText || undefined
                 );
@@ -4423,7 +4427,8 @@ _Your order will be confirmed and processed immediately upon successful payment.
                                                     </button>
                                                     <button
                                                         onClick={handleCreateOrder}
-                                                        disabled={cart.length === 0 || orderLoading}
+                                                        disabled={cart.length === 0 || orderLoading || !canCreateOrder}
+                                                        title={!permissionsLoading && !canCreateOrder ? "Sales create permission required" : undefined}
                                                         className="bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-bold py-2.5 rounded-lg flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
                                                     >
                                                         {orderLoading ? <Loader2 size={16} className="animate-spin" /> : <CheckCheck size={16} />}

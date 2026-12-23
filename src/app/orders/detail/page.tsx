@@ -55,7 +55,12 @@ import {
     type ShipmentRow,
 } from "@/lib/shipments";
 
+import { usePermissions } from "@/hooks/usePermissions";
+
 function OrderDetailContent() {
+    const { canCreate, canUpdate, loading: permissionsLoading } = usePermissions();
+    const canUpdateOrder = !permissionsLoading && canUpdate("sales");
+    const canCreateAndUpdateOrder = canUpdateOrder && canCreate("sales");
     const router = useRouter();
     const searchParams = useSearchParams();
     const id = searchParams.get("id");
@@ -108,7 +113,7 @@ function OrderDetailContent() {
     }, [id, fetchOrder, fetchShipments]);
 
     const handleConvert = async () => {
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         setActionLoading(true);
         const success = order.order_type === 'proforma'
             ? await convertProformaToOrder(order.id)
@@ -120,7 +125,7 @@ function OrderDetailContent() {
     };
 
     const handleConvertToProforma = async () => {
-        if (!order) return;
+        if (!canCreateAndUpdateOrder || !order) return;
         setActionLoading(true);
         const res = await convertEstimateToProforma(order.id);
         if (res.success && res.proformaId) {
@@ -130,7 +135,7 @@ function OrderDetailContent() {
     };
 
     const handleCreateChallan = async () => {
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         setActionLoading(true);
         const res = await convertOrderToChallan(order.id);
         if (res.success && res.challanId) {
@@ -143,7 +148,7 @@ function OrderDetailContent() {
     };
 
     const handleConfirm = async () => {
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         setActionLoading(true);
         const success = await confirmSalesOrder(order.id);
         if (success) {
@@ -153,7 +158,7 @@ function OrderDetailContent() {
     };
 
     const handleInvoice = async () => {
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         setActionLoading(true);
         const result = await generateInvoiceFromOrder(order.id);
         if (result.success) {
@@ -166,7 +171,7 @@ function OrderDetailContent() {
     };
 
     const handleExpectedDelivery = async () => {
-        if (!order || !expectedDelivery) return;
+        if (!canUpdateOrder || !order || !expectedDelivery) return;
         setActionLoading(true);
         const result = await setExpectedDelivery(pb, order.id, expectedDelivery);
         if (result.success) {
@@ -179,14 +184,14 @@ function OrderDetailContent() {
     };
 
     const handleCreateShipment = () => {
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         setShipmentForm({ carrier: "", awbNumber: "", trackingUrl: "" });
         setShowShipmentDialog(true);
     };
 
     const submitCreateShipment = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         if (!shipmentForm.carrier.trim() || !shipmentForm.awbNumber.trim()) {
             toast.error("Carrier name and AWB / tracking number are required.");
             return;
@@ -222,6 +227,7 @@ function OrderDetailContent() {
     };
 
     const handleMarkDelivered = async (shipmentId: string) => {
+        if (!canUpdateOrder) return;
         const result = await updateShipmentStatus(pb, shipmentId, "delivered");
         if (result.success) {
             toast.success("Shipment marked delivered");
@@ -233,14 +239,14 @@ function OrderDetailContent() {
     };
 
     const handleCodCollected = () => {
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         setCodReference("");
         setShowCodDialog(true);
     };
 
     const submitCodCollected = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         if (!codReference.trim()) {
             toast.error("A collection reference is required to settle COD.");
             return;
@@ -261,13 +267,13 @@ function OrderDetailContent() {
     };
 
     const canSplitOrder =
-        !!order &&
+        canCreateAndUpdateOrder && !!order &&
         order.order_type !== "estimate" &&
         ["draft", "sent", "confirmed"].includes(order.status) &&
         ((order.items?.length ?? 0) > 1 || (order.items?.some((item) => item.quantity > 1) ?? false));
 
     const handleOpenSplitDialog = () => {
-        if (!order?.items) return;
+        if (!canCreateAndUpdateOrder || !order?.items) return;
         const init: Record<string, number> = {};
         for (const item of order.items) {
             init[item.id] = 0;
@@ -279,7 +285,7 @@ function OrderDetailContent() {
 
     const handleSplitOrder = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!order?.items) return;
+        if (!canCreateAndUpdateOrder || !order?.items) return;
         const payload = order.items
             .map((item) => ({
                 orderItemId: item.id,
@@ -304,7 +310,7 @@ function OrderDetailContent() {
     };
 
     const handleCancel = () => {
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         setCancelReason("");
         setCancelRefundRef("");
         setShowCancelDialog(true);
@@ -312,7 +318,7 @@ function OrderDetailContent() {
 
     const submitCancelOrder = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!order) return;
+        if (!canUpdateOrder || !order) return;
         // CO-15: a paid order can only be cancelled together with a refund
         // reference; otherwise stock would be restored while the CRM still
         // reports paid revenue for a cancelled order.
@@ -395,7 +401,7 @@ function OrderDetailContent() {
                             <Button
                                 variant="outline"
                                 onClick={handleConvertToProforma}
-                                disabled={actionLoading}
+                                disabled={actionLoading || !canCreateAndUpdateOrder}
                                 className="border-purple-500/40 text-purple-300 hover:bg-purple-500/10"
                             >
                                 <FileText size={18} className="mr-2" />
@@ -406,7 +412,7 @@ function OrderDetailContent() {
                         {isQuoteOrProforma && order.status !== 'cancelled' && (
                             <Button
                                 onClick={handleConvert}
-                                disabled={actionLoading}
+                                disabled={actionLoading || !canUpdateOrder}
                                 className="bg-green-600 hover:bg-green-700"
                             >
                                 <CheckCircle size={18} className="mr-2" />
@@ -417,7 +423,7 @@ function OrderDetailContent() {
                         {!isQuoteOrProforma && order.status === 'draft' && (
                             <Button
                                 onClick={handleConfirm}
-                                disabled={actionLoading}
+                                disabled={actionLoading || !canUpdateOrder}
                                 className="bg-green-600 hover:bg-green-700"
                             >
                                 <CheckCircle size={18} className="mr-2" />
@@ -429,7 +435,7 @@ function OrderDetailContent() {
                             <Button
                                 variant="outline"
                                 onClick={handleCreateChallan}
-                                disabled={actionLoading}
+                                disabled={actionLoading || !canUpdateOrder}
                                 className="border-blue-500/40 text-blue-300 hover:bg-blue-500/10"
                             >
                                 <Truck size={18} className="mr-2" />
@@ -440,7 +446,7 @@ function OrderDetailContent() {
                         {!isQuoteOrProforma && order.status === 'confirmed' && (
                             <Button
                                 onClick={handleInvoice}
-                                disabled={actionLoading}
+                                disabled={actionLoading || !canUpdateOrder}
                             >
                                 <FileText size={18} className="mr-2" />
                                 Generate Invoice
@@ -476,7 +482,7 @@ function OrderDetailContent() {
                             <Button
                                 variant="outline"
                                 onClick={handleCancel}
-                                disabled={actionLoading}
+                                disabled={actionLoading || !canUpdateOrder}
                                 className="border-red-500/40 text-red-400 hover:bg-red-500/10 font-bold"
                             >
                                 <XCircle size={18} className="mr-2" />
@@ -618,9 +624,10 @@ function OrderDetailContent() {
                                         type="date"
                                         value={expectedDelivery || String((order as { expected_delivery_date?: string }).expected_delivery_date || "").slice(0, 10)}
                                         onChange={(e) => setEtaDraft(e.target.value)}
+                                        disabled={!canUpdateOrder}
                                         className="bg-bg-navy border border-surface-hover rounded-lg px-2 py-1.5 text-xs text-white"
                                     />
-                                    <Button variant="outline" onClick={handleExpectedDelivery} disabled={actionLoading}>
+                                    <Button variant="outline" onClick={handleExpectedDelivery} disabled={actionLoading || !canUpdateOrder} title={!permissionsLoading && !canUpdateOrder ? "Sales update permission required" : undefined}>
                                         Save ETA
                                     </Button>
                                 </div>
@@ -651,6 +658,7 @@ function OrderDetailContent() {
                                             <button
                                                 type="button"
                                                 onClick={() => handleMarkDelivered(shipment.id)}
+                                                disabled={!canUpdateOrder}
                                                 className="text-emerald-400 underline block"
                                             >
                                                 Mark delivered
@@ -660,7 +668,7 @@ function OrderDetailContent() {
                                     );
                                 })}
                                 <div className="flex flex-wrap gap-2 pt-2">
-                                    <Button variant="outline" onClick={handleCreateShipment} disabled={actionLoading}>
+                                    <Button variant="outline" onClick={handleCreateShipment} disabled={actionLoading || !canUpdateOrder}>
                                         <Truck size={16} className="mr-1.5" />
                                         Record Dispatch
                                     </Button>
@@ -670,7 +678,7 @@ function OrderDetailContent() {
                                             <Button
                                                 variant="outline"
                                                 onClick={handleCodCollected}
-                                                disabled={actionLoading}
+                                                disabled={actionLoading || !canUpdateOrder}
                                                 className="border-emerald-500/40 text-emerald-400"
                                             >
                                                 Mark COD Collected

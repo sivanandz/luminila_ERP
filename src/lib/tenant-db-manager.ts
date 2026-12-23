@@ -349,6 +349,7 @@ export async function ensureTenantPocketBaseRunning(port: number, dataDir: strin
             // is an explicit opt-in so a provisioned tenant is never exposed by
             // accident on a shared showroom network.
             `--http=${process.env.PB_TENANT_BIND || '127.0.0.1'}:${port}`,
+            `--hooksDir=${path.join(PB_ROOT_DIR, 'pb_hooks')}`,
             `--dir=${dataDir}`,
             `--migrationsDir=${PB_MIGRATIONS_DIR}`,
         ],

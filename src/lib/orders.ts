@@ -1285,7 +1285,10 @@ export async function cancelSalesOrder(
         status: 'cancelled',
         internal_notes: [order.internal_notes, auditLine].filter(Boolean).join('\n'),
     };
-    if (refundReference) update.payment_status = 'REFUNDED';
+    if (paymentStatus === 'PAID') {
+        update.payment_status = 'REFUNDED';
+        update.refund_reference = refundReference;
+    }
 
     await pb.collection('sales_orders').update(orderId, update);
 
@@ -1295,7 +1298,7 @@ export async function cancelSalesOrder(
         restored: restore.restored,
         alreadyRestored: restore.alreadyRestored,
         alreadyCancelled: false,
-        paymentReversed: Boolean(refundReference),
+        paymentReversed: paymentStatus === 'PAID',
     };
 }
 

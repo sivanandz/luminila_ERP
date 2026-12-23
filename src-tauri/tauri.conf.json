@@ -35,6 +35,7 @@
     "resources": {
       "../pocketbase/pocketbase.exe": "pocketbase/pocketbase.exe",
       "../pocketbase/pb_migrations": "pocketbase/pb_migrations",
+      "../pocketbase/pb_hooks": "pocketbase/pb_hooks",
       "../server-dist": "server"
     },
     "icon": [

@@ -222,9 +222,11 @@ function InventoryContent() {
     const canCreateProducts = canMutateCatalog("create");
     const canUpdateProducts = canMutateCatalog("update");
     const canDeleteProducts = canMutateCatalog("delete");
-    const email = pb.authStore.model?.email;
+    const user = pb.authStore.record;
+    const isTenantOwner = user?.collectionName === "users" && user.email === (user.account_email || user.email);
+    const canManageDiscrepancies = !permissionsLoading && (isTenantOwner || hasPermission("inventory", "update"));
     const canWriteInventorySettings = !permissionsLoading && (
-        (Boolean(email) && email === accountScopeEmail()) ||
+        isTenantOwner ||
         hasPermission("inventory", "update") ||
         hasPermission("settings", "update")
     );
@@ -1625,17 +1627,19 @@ function InventoryContent() {
                                                     }}>
                                                         <Share2 size={14} className="mr-2 text-emerald-400" /> WhatsApp Broadcast
                                                     </DropdownMenuItem>
-                                                    <DropdownMenuItem onClick={() => {
-                                                        setSelectedDiscrepancyProduct({
-                                                            id: product.id,
-                                                            name: product.name,
-                                                            sku: product.sku,
-                                                            stock: product.stock,
-                                                        });
-                                                        setShowDiscrepancyModal(true);
-                                                    }}>
-                                                        <AlertTriangle size={14} className="mr-2 text-amber-400" /> Flag Discrepancy
-                                                    </DropdownMenuItem>
+                                                    {canManageDiscrepancies && (
+                                                        <DropdownMenuItem onClick={() => {
+                                                            setSelectedDiscrepancyProduct({
+                                                                id: product.id,
+                                                                name: product.name,
+                                                                sku: product.sku,
+                                                                stock: product.stock,
+                                                            });
+                                                            setShowDiscrepancyModal(true);
+                                                        }}>
+                                                            <AlertTriangle size={14} className="mr-2 text-amber-400" /> Flag Discrepancy
+                                                        </DropdownMenuItem>
+                                                    )}
                                                     <DropdownMenuItem onClick={() => {
                                                         setSelectedPOProduct(product);
                                                         setShowPOHistoryModal(true);
@@ -1687,21 +1691,23 @@ function InventoryContent() {
                                                 >
                                                     <Share2 size={18} />
                                                 </button>
-                                                <button
-                                                    onClick={() => {
-                                                        setSelectedDiscrepancyProduct({
-                                                            id: product.id,
-                                                            name: product.name,
-                                                            sku: product.sku,
-                                                            stock: product.stock,
-                                                        });
-                                                        setShowDiscrepancyModal(true);
-                                                    }}
-                                                    title="Flag Damaged, Missing, or Send to Vendor for Replacement"
-                                                    className="bg-amber-500 hover:bg-amber-400 text-slate-950 p-2 rounded-lg hover:scale-110 transition-transform font-bold"
-                                                >
-                                                    <AlertTriangle size={18} />
-                                                </button>
+                                                {canManageDiscrepancies && (
+                                                    <button
+                                                        onClick={() => {
+                                                            setSelectedDiscrepancyProduct({
+                                                                id: product.id,
+                                                                name: product.name,
+                                                                sku: product.sku,
+                                                                stock: product.stock,
+                                                            });
+                                                            setShowDiscrepancyModal(true);
+                                                        }}
+                                                        title="Flag Damaged, Missing, or Send to Vendor for Replacement"
+                                                        className="bg-amber-500 hover:bg-amber-400 text-slate-950 p-2 rounded-lg hover:scale-110 transition-transform font-bold"
+                                                    >
+                                                        <AlertTriangle size={18} />
+                                                    </button>
+                                                )}
                                                 <button
                                                     onClick={() => {
                                                         setSelectedPOProduct(product);
@@ -2727,6 +2733,7 @@ function InventoryContent() {
             {/* Stock Discrepancies, Quarantine & Vendor Replacements Modal */}
             <DiscrepancyModal
                 isOpen={showDiscrepancyModal}
+                canManage={canManageDiscrepancies}
                 onClose={() => {
                     setShowDiscrepancyModal(false);
                     setSelectedDiscrepancyProduct(null);

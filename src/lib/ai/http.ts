@@ -124,15 +124,16 @@ export async function authenticateAiRequest(
         };
     }
 
-    const admin = session.isSuperuser === true || (await hasCapability(session, 'settings', 'update'));
-    const cache = new Map<string, Promise<boolean>>();
+    // Provider management permission does not grant access to ERP records.
+    const settingsUpdate = hasCapability(session, 'settings', 'update');
+    const cache = new Map<string, Promise<boolean>>([['settings:update', settingsUpdate]]);
     const capabilities: CapabilityChecker = {
-        isAdmin: admin,
+        isAdmin: await settingsUpdate,
         has: (resource, action) => {
             const key = `${resource}:${action}`;
             const existing = cache.get(key);
             if (existing) return existing;
-            const promise = admin ? Promise.resolve(true) : hasCapability(session, resource, action);
+            const promise = hasCapability(session, resource, action);
             cache.set(key, promise);
             return promise;
         },

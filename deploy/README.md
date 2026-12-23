@@ -58,7 +58,7 @@ sudo -u luminila curl -L -o /tmp/pb.zip \
   https://github.com/pocketbase/pocketbase/releases/download/v0.25.0/pocketbase_0.25.0_linux_amd64.zip
 sudo -u luminila unzip -o -j /tmp/pb.zip pocketbase -d /opt/luminila/pocketbase
 sudo chmod +x /opt/luminila/pocketbase/pocketbase
-sudo -u luminila cp -r pocketbase/pb_migrations /opt/luminila/pocketbase/pb_migrations
+sudo -u luminila cp -r pocketbase/pb_migrations pocketbase/pb_hooks /opt/luminila/pocketbase/
 
 # environment (ERP + Storefront)
 sudo install -m 600 deploy/env.example /etc/luminila/env
@@ -94,8 +94,17 @@ sudo systemctl enable --now luminila-pocketbase luminila-next luminila-storefron
 systemctl status luminila-pocketbase luminila-next luminila-storefront luminila-whatsapp
 ```
 
-PocketBase applies `pb_migrations` on start, so the database schema follows the
-repository.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f173a16e6440345fda97091636fc8c6a51c69a2d2cbb9870689a84108fd0e7e4 -->
+
+PocketBase applies `pb_migrations` on start. Repeat the copy command above
+before restarting PocketBase after an update so the migrations and hooks stay
+in sync. PocketBase loads `pb_hooks` next to `pb_data` by default. For an
+instance whose data directory lives elsewhere, pass `--hooksDir` with the
+deployed hooks path. The discrepancy resolution endpoint requires these hooks.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## 4. Public ingress — Cloudflare Tunnel (storefront only)
 
@@ -204,6 +213,10 @@ backup only on the same disk is not a backup.
       STOP registration, and `TENANT_REGISTRY_KEY` is present so the gateway
       secrets stored by `/api/settings/secrets` are encrypted at rest.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:14d82f86819f6e6f2037e9729eb2a1adfc94d79416b5565e6ce41f1a8227741b -->
+
 ## 9. WhatsApp sidecar notes
 
 - Runs as `luminila-whatsapp`, `127.0.0.1:21465`, protected by
@@ -213,6 +226,15 @@ backup only on the same disk is not a backup.
   (`https://<machine>.<tailnet>.ts.net`).
 - Pair the WhatsApp session once over the tailnet (scan the QR from the ERP);
   the session data lives on the VPS and must be included in backups.
+- For catalog writes, generate a separate key with `openssl rand -hex 32` and set
+  `WPP_CATALOG_GRANT_KEY` in the private environment shared by Next and the
+  sidecar. Restart both services together. The browser must never receive this
+  key. Without it, catalog writes are disabled.
+- In opt-in multi-account mode, pair each tenant again after upgrading. New
+  profile names do not reuse old names because more than one tenant could
+  have shared an old name. Single-account deployments keep their existing profile.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## 10. Updating
 

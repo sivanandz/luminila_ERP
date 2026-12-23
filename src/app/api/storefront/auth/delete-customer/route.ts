@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createTenantClient } from "@/lib/pocketbase";
 import { verifyCustomerToken } from "@/lib/customer-token";
 import { getStorefrontBinding } from "@/lib/storefront";
+import { matchesStorefrontPhone } from "@/lib/storefront-phone";
 import { recordConsentEvent } from "@/lib/consent-ledger";
 
 const CORS_HEADERS = {
@@ -77,10 +78,17 @@ async function handleDelete(req: Request) {
             );
         }
 
+        if (!matchesStorefrontPhone(existing.phone, customerAuth.phone)) {
+            return NextResponse.json(
+                { success: false, error: "The customer phone has changed or does not match this session. Please sign in again." },
+                { status: 403, headers: CORS_HEADERS }
+            );
+        }
+
         // Consent ledger (A30): deletion revokes marketing and service consent.
         // The events are written before removal and keep the phone number so the
         // revocation survives the deleted relation.
-        const deletedPhone = existing.phone || customerAuth.phone || "";
+        const deletedPhone = customerAuth.phone;
         await recordConsentEvent(client, {
             phone: deletedPhone,
             channel: "storefront",

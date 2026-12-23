@@ -50,12 +50,14 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Switch } from "@/components/ui/switch";
 import { pb } from "@/lib/pocketbase";
+import { useAuth } from "@/contexts/AuthContext";
 import { getConsentState, recordConsentEvent } from "@/lib/consent-ledger";
 import { toast } from "sonner";
 import {
     getLoyaltyAccount,
     getTransactionHistory,
     adjustPoints,
+    canAdjustLoyaltyPoints,
     type LoyaltyAccount,
     type LoyaltyTransaction,
 } from "@/lib/loyalty";
@@ -105,6 +107,7 @@ function CustomerDetailContent() {
     const searchParams = useSearchParams();
     const router = useRouter();
     const id = searchParams.get("id");
+    const { user, isValid } = useAuth();
 
     const [customer, setCustomer] = useState<Customer | null>(null);
     const [loading, setLoading] = useState(true);
@@ -124,6 +127,18 @@ function CustomerDetailContent() {
     const [adjustDelta, setAdjustDelta] = useState("");
     const [adjustReason, setAdjustReason] = useState("");
     const [adjustingPoints, setAdjustingPoints] = useState(false);
+    const [adjustmentAccess, setAdjustmentAccess] = useState<{ user: typeof user; accountId: string } | null>(null);
+    const canAdjust = isValid && adjustmentAccess?.user === user
+        && adjustmentAccess?.accountId === loyaltyAccount?.id && loyaltyAccount?.customer === id;
+
+    useEffect(() => {
+        if (!isValid || !user || !loyaltyAccount || loyaltyAccount.customer !== id) return;
+        let cancelled = false;
+        void canAdjustLoyaltyPoints(loyaltyAccount).then((allowed) => {
+            if (!cancelled) setAdjustmentAccess(allowed ? { user, accountId: loyaltyAccount.id } : null);
+        });
+        return () => { cancelled = true; };
+    }, [id, isValid, loyaltyAccount, user]);
 
     // Edit form state
     const [editForm, setEditForm] = useState({
@@ -227,7 +242,7 @@ function CustomerDetailContent() {
 
     const handleAdjustPoints = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!id) return;
+        if (!id || !canAdjust) return;
         const delta = Math.trunc(Number(adjustDelta));
         if (!Number.isFinite(delta) || delta === 0) {
             toast.error("Enter a non-zero points adjustment (+ or -)");
@@ -711,7 +726,7 @@ function CustomerDetailContent() {
                                                 </div>
                                             </div>
 
-                                            <form onSubmit={handleAdjustPoints} className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-2 border-t border-border">
+                                            {canAdjust && <form onSubmit={handleAdjustPoints} className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-2 border-t border-border">
                                                 <Input
                                                     type="number"
                                                     placeholder="Points (+/-)"
@@ -728,7 +743,7 @@ function CustomerDetailContent() {
                                                 <Button type="submit" size="sm" disabled={adjustingPoints} className="h-9 text-xs font-semibold">
                                                     {adjustingPoints ? "Saving..." : "Adjust Points"}
                                                 </Button>
-                                            </form>
+                                            </form>}
                                         </CardContent>
                                     </Card>
 

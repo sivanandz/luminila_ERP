@@ -43,6 +43,7 @@ export interface LoyaltyTier {
 
 export interface LoyaltyAccount {
     id: string;
+    account_email?: string;
     customer: string; // Relation
     tier?: string; // Relation
     total_points_earned: number;
@@ -576,6 +577,24 @@ export async function redeemPoints(
             throw error;
         }
     });
+}
+
+/** Form visibility only. PocketBase enforces the same policy on every write. */
+export async function canAdjustLoyaltyPoints(account: LoyaltyAccount): Promise<boolean> {
+    const user = pb.authStore.record;
+    if (!pb.authStore.isValid || !user) return false;
+    if (pb.authStore.isSuperuser) return true;
+
+    const owner = account.account_email;
+    if (!owner || (owner !== user.email && owner !== user.account_email)) return false;
+    if (owner === user.email) return true;
+
+    // Keep these roles aligned with the customer writer migration.
+    return pb.collection('user_roles').getFirstListItem(
+        pb.filter('user = {:user} && (role.name = "Admin" || role.name = "Manager" || role.name = "Staff")', {
+            user: user.id,
+        }),
+    ).then(() => true, () => false);
 }
 
 export async function adjustPoints(

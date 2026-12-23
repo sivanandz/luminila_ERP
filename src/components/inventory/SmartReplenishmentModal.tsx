@@ -27,6 +27,7 @@ import {
     type VendorRestockGroup,
 } from "@/lib/replenishment";
 import { createPurchaseOrder } from "@/lib/purchase";
+import { usePermissions } from "@/hooks/usePermissions";
 
 interface SmartReplenishmentModalProps {
     open: boolean;
@@ -38,6 +39,8 @@ export function SmartReplenishmentModal({
     onOpenChange,
 }: SmartReplenishmentModalProps) {
     const router = useRouter();
+    const { canCreate, loading: permissionsLoading } = usePermissions();
+    const canCreateDraftPO = !permissionsLoading && canCreate("purchase_orders");
     const [loading, setLoading] = useState(false);
     const [groups, setGroups] = useState<VendorRestockGroup[]>([]);
     const [creatingPOForVendor, setCreatingPOForVendor] = useState<string | null>(null);
@@ -69,6 +72,10 @@ export function SmartReplenishmentModal({
     }, [open]);
 
     const handleCreateDraftPO = async (group: VendorRestockGroup) => {
+        if (!canCreateDraftPO) {
+            toast.error("You do not have permission to create purchase orders.");
+            return;
+        }
         if (!group.vendorId) {
             toast.error("Please assign a supplier to these items before creating a Purchase Order.");
             return;
@@ -161,6 +168,7 @@ export function SmartReplenishmentModal({
                                 </DialogTitle>
                                 <DialogDescription className="text-xs text-moonstone mt-0.5">
                                     Automatically aggregated by supplier based on current stock, pending POs, and sales velocity.
+                                    {!permissionsLoading && !canCreateDraftPO && " You do not have permission to create purchase orders."}
                                 </DialogDescription>
                             </div>
                             <Badge variant="outline" className="border-primary/40 text-primary text-xs font-mono">
@@ -218,7 +226,7 @@ export function SmartReplenishmentModal({
 
                                                 <Button
                                                     size="sm"
-                                                    disabled={isBusy || !group.vendorId}
+                                                    disabled={!canCreateDraftPO || isBusy || !group.vendorId}
                                                     onClick={() => void handleCreateDraftPO(group)}
                                                     title={!group.vendorId ? "Assign a supplier in Vendor Mappings first" : "Create 1-Click Draft PO"}
                                                     className="h-8 text-xs font-bold bg-primary text-primary-foreground disabled:opacity-50"

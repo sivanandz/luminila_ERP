@@ -124,7 +124,56 @@ static SIDECAR_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[cfg(desktop)]
 fn sidecar_token() -> &'static str {
-    SIDECAR_TOKEN.get_or_init(generate_sidecar_token).as_str()
+    SIDECAR_TOKEN
+        .get_or_init(|| {
+            #[cfg(debug_assertions)]
+            if let Some(token) = dev_sidecar_setting("WPPCONNECT_SECRET", ".dev-wpp-secret", |s| s.len() >= 16) {
+                return token;
+            }
+            generate_sidecar_token()
+        })
+        .as_str()
+}
+
+#[cfg(all(desktop, debug_assertions))]
+fn dev_sidecar_setting(
+    variable: &str,
+    file: &str,
+    valid: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(file);
+    [
+        std::env::var(variable).unwrap_or_default(),
+        std::fs::read_to_string(path).unwrap_or_default(),
+    ]
+    .iter()
+    .map(|value| value.trim())
+    .find(|value| valid(value))
+    .map(str::to_owned)
+}
+
+/// Private key shared by the bundled Next server and the sidecar only.
+#[cfg(desktop)]
+fn catalog_grant_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        #[cfg(debug_assertions)]
+        if let Some(key) = dev_sidecar_setting("WPP_CATALOG_GRANT_KEY", ".dev-wpp-catalog-key", |s| {
+            s.len() == 64
+                && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && s != sidecar_token()
+        }) {
+            return key;
+        }
+
+        let mut bytes = [0u8; 32];
+        if !fill_os_random(&mut bytes) {
+            log::error!("OS randomness unavailable; WhatsApp catalog writes are disabled");
+            return String::new();
+        }
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    })
+    .as_str()
 }
 
 /// Owns the WPPConnect sidecar child so restart/health-monitor/path exits cannot
@@ -177,7 +226,8 @@ fn start_sidecar(app: &tauri::AppHandle) -> Result<(), String> {
         .shell()
         .sidecar("wppconnect-server")
         .map_err(|e| format!("Failed to create sidecar command: {}", e))?
-        .env("WPPCONNECT_SECRET", sidecar_token());
+        .env("WPPCONNECT_SECRET", sidecar_token())
+        .env("WPP_CATALOG_GRANT_KEY", catalog_grant_key());
 
     let (mut rx, child) = sidecar
         .spawn()
@@ -319,6 +369,11 @@ fn spawn_pocketbase(app: &tauri::AppHandle, port: u16) -> Result<Child, String> 
         ));
     }
 
+    let hooks = app
+        .path()
+        .resolve("pocketbase/pb_hooks", BaseDirectory::Resource)
+        .map_err(|e| format!("resolve PocketBase hooks: {}", e))?;
+
     let data_dir = app
         .path()
         .app_data_dir()
@@ -332,6 +387,8 @@ fn spawn_pocketbase(app: &tauri::AppHandle, port: u16) -> Result<Child, String> 
         .arg(format!("--http=127.0.0.1:{}", port))
         .arg(format!("--dir={}", data_dir.display()))
         .arg(format!("--migrationsDir={}", migrations.display()))
+        .arg(format!("--hooksDir={}", hooks.display()))
+        .env("NO_COLOR", "1")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

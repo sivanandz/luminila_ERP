@@ -14,6 +14,7 @@
  */
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { DEFAULT_SETUP_ROLES } from '../lib/setup';
 
 const BASE = process.env.PB_RULES_URL;
 const EMAIL = process.env.PB_RULES_EMAIL;
@@ -141,12 +142,25 @@ async function main(): Promise<void> {
     const ensureRole = async (name: string, owner: string): Promise<string> =>
         (await findOne('roles', `name="${name}"`)) ?? pbId((await create('roles', {
             name, is_system: !owner, account_email: owner,
-            permissions: { inventory: INVENTORY_ROLE_PERMISSIONS[name], ...(name === 'Manager' ? { users: ['read'] } : {}) },
+            permissions: {
+                ...(DEFAULT_SETUP_ROLES.find((role) => role.name === name)?.permissions ?? {}),
+                inventory: INVENTORY_ROLE_PERMISSIONS[name],
+                ...(name === 'Manager' ? { users: ['read'] } : {}),
+            },
         })).data.id);
 
     const roleId: Record<string, string> = {};
     for (const name of [...Object.keys(INVENTORY_ROLE_PERMISSIONS), 'Custom Clerk']) {
         roleId[name] = await ensureRole(name, ['Custom Clerk', 'Stock Adjuster'].includes(name) ? A : '');
+    }
+    for (const [name, permissions] of Object.entries({
+        Manager: { settings: ['read'], products: ['create'] },
+        'Custom Clerk': { settings: ['read', 'update'] },
+    })) {
+        const reply = await api(recordPath('roles', roleId[name]), {
+            method: 'PATCH', token: superuser, body: { permissions },
+        });
+        assert.equal(reply.status, 200, `could not set ${name} test permissions`);
     }
 
     const tokens: Record<string, string> = {};
@@ -211,6 +225,37 @@ async function main(): Promise<void> {
     }
 
     console.log('pb-rules');
+    for (const collection of ['categories', 'product_attributes', 'inventory_locations']) {
+        await test(`${collection}: mutations require both tenant ownership and a write grant`, async () => {
+            for (const persona of ['admin', 'custom', 'manager', 'viewer', 'norole', 'adminB']) {
+                const token = tokens[persona];
+                const settings = ['admin', 'custom'].includes(persona);
+                const mayCreate = settings || (collection === 'categories' && persona === 'manager');
+                const body = { ...(await minimalRecord(collection, A)), name: `Metadata ${runTag}` };
+                const created = await create(collection, body, token);
+                if (ok(created)) await remove(collection, pbId(created.data.id));
+                assert.equal(ok(created), mayCreate, `${persona}: create returned ${created.status}`);
+
+                const seed = await create(collection, body);
+                assert.equal(seed.status, 200, `could not seed ${collection}`);
+                const id = pbId(seed.data.id);
+                const path = recordPath(collection, id);
+                try {
+                    if (persona === 'viewer') {
+                        assert.equal((await api(path, { token })).status, 200, 'Viewer lost read access');
+                    }
+                    const changeOwner = await api(path, { method: 'PATCH', token, body: { account_email: B } });
+                    assert.equal(changeOwner.status, 404, `${persona}: changed ownership`);
+                    const updated = await api(path, { method: 'PATCH', token, body: { name: 'Renamed' } });
+                    assert.equal(ok(updated), settings, `${persona}: update returned ${updated.status}`);
+                    const deleted = await api(path, { method: 'DELETE', token });
+                    assert.equal(ok(deleted), settings, `${persona}: delete returned ${deleted.status}`);
+                } finally {
+                    await remove(collection, id);
+                }
+            }
+        });
+    }
     const snapshot = process.env.PB_RULES_SNAPSHOT === '1';
     const matrix: Record<string, Record<string, string>> = {};
 
@@ -266,6 +311,34 @@ async function main(): Promise<void> {
                 } finally {
                     await remove('user_roles', link);
                 }
+        await test('purchase order and line creation require a tenant procurement grant', async () => {
+            const assertCreate = async (persona: string, allowed: boolean) => {
+                for (const collection of ['purchase_orders', 'purchase_order_items']) {
+                    const body = await minimalRecord(collection, A);
+                    const reply = await create(collection, body, tokens[persona]);
+                    if (ok(reply)) await remove(collection, pbId(reply.data.id));
+                    assert.equal(reply.status, allowed ? 200 : 400,
+                        `${persona} creating ${collection}: ${JSON.stringify(reply.data).slice(0, 200)}`);
+                }
+            };
+            const setCustomPermissions = async (purchaseOrders: string | string[]) => {
+                const reply = await api(recordPath('roles', roleId['Custom Clerk']), {
+                    method: 'PATCH', token: superuser,
+                    body: { permissions: { purchase_orders: purchaseOrders, sales: ['create'] } },
+                });
+                assert.equal(reply.status, 200, 'could not change the custom role fixture');
+            };
+            for (const persona of ['admin', 'manager']) await assertCreate(persona, true);
+            for (const persona of ['staff', 'viewer', 'norole', 'adminB']) await assertCreate(persona, false);
+            try {
+                await setCustomPermissions(['read']);
+                await assertCreate('custom', false);
+                await setCustomPermissions(['read', 'create']);
+                await assertCreate('custom', true);
+                await setCustomPermissions('create');
+                await assertCreate('custom', false);
+            } finally {
+                await setCustomPermissions([]);
             }
         });
     }
@@ -395,6 +468,44 @@ async function main(): Promise<void> {
         const allowed = await api(recordPath('products', product), { method: 'DELETE', token: tokens.admin });
         assert.equal(allowed.status, 204);
         assert.equal((await api(recordPath('product_variants', variant), su)).status, 404);
+    await test('loyalty balances and ledger writes require customer update authority', async () => {
+        const customer = pbId((await create('customers', await minimalRecord('customers', A))).data.id);
+        const accountBody = { customer, account_email: A, current_balance: 25, total_points_earned: 25 };
+        const writers = ['owner', 'admin', 'manager', 'staff'];
+        for (const persona of [...writers, 'custom', ...NON_WRITERS]) {
+            const token = tokens[persona];
+            const mayWrite = writers.includes(persona);
+            const seed = await create('loyalty_accounts', accountBody);
+            const account = pbId(seed.data.id);
+            const ledgerBody = { account, account_email: A, type: 'adjust', points: 5, balance_after: 30 };
+            const entry = pbId((await create('loyalty_transactions', ledgerBody)).data.id);
+            const read = (collection: string, id: string, token: string) => api(recordPath(collection, id), { token });
+            const patch = (collection: string, id: string, body: unknown) =>
+                api(recordPath(collection, id), { method: 'PATCH', token, body });
+            const deleteWithRole = (collection: string, id: string) =>
+                api(recordPath(collection, id), { method: 'DELETE', token });
+
+            assert.equal(ok(await read('loyalty_accounts', account, token)), persona !== 'adminB', `${persona} account read`);
+            assert.equal(ok(await read('loyalty_transactions', entry, token)), persona !== 'adminB', `${persona} ledger read`);
+            const created = await create('loyalty_accounts', accountBody, token);
+            const updated = await patch('loyalty_accounts', account, { 'current_balance+': 5, 'total_points_earned+': 5 });
+            const recorded = await create('loyalty_transactions', ledgerBody, token);
+            const edited = await patch('loyalty_transactions', entry, { description: 'Adjustment' });
+            const deleted = await deleteWithRole('loyalty_transactions', entry);
+            for (const [operation, reply] of Object.entries({ created, updated, recorded, edited, deleted })) {
+                assert.equal(ok(reply), mayWrite, `${persona} ${operation} returned ${reply.status}`);
+            }
+            const persisted = await read('loyalty_accounts', account, superuser);
+            assert.equal(persisted.data.current_balance, mayWrite ? 30 : 25, `${persona} balance`);
+            assert.equal(persisted.data.total_points_earned, mayWrite ? 30 : 25, `${persona} lifetime earned`);
+            // Remove ledger references so they cannot mask an authorization result.
+            if (ok(recorded)) await remove('loyalty_transactions', pbId(recorded.data.id));
+            if (!ok(deleted)) await remove('loyalty_transactions', entry);
+            assert.equal(ok(await deleteWithRole('loyalty_accounts', account)), mayWrite, `${persona} account delete`);
+            if (ok(created)) await remove('loyalty_accounts', pbId(created.data.id));
+            await remove('loyalty_accounts', account);
+        }
+        await remove('customers', customer);
     });
 
     // activity_logs are claim markers that staff delete, so only update/delete are restricted.
@@ -597,6 +708,34 @@ async function main(): Promise<void> {
             await remove(collection, pbId(seeded.data.id));
         }
         await remove(collection, pbId(ordinaryRow.data.id));
+    await test('store_settings: storefront content is readable but only writable by a superuser', async () => {
+        const collection = 'store_settings';
+        const key = 'storefront_content';
+        const content = { key, value: { hero: {} }, category: 'ordinary', account_email: A };
+        const patch = (id: string, token: string, body: Record<string, unknown>) =>
+            api(recordPath(collection, id), { method: 'PATCH', token, body });
+        const cms = pbId((await create(collection, content)).data.id);
+        try {
+            for (const persona of ['staff', 'admin']) {
+                const token = tokens[persona];
+                const ordinary = pbId((await create(collection, { ...content, key: `ordinary_${runTag}_${persona}` }, token)).data.id);
+                try {
+                    assert.equal((await api(recordPath(collection, cms), { token })).status, 200);
+                    assert.equal((await create(collection, content, token)).status, 400);
+                    assert.equal((await patch(cms, token, { value: {} })).status, 404);
+                    assert.equal((await patch(cms, token, { key: 'ordinary' })).status, 404);
+                    assert.equal((await patch(ordinary, token, { key })).status, 404);
+                    assert.equal((await api(recordPath(collection, cms), { method: 'DELETE', token })).status, 404);
+                    assert.equal(ok(await patch(ordinary, token, { value: {} })), true);
+                    assert.equal((await api(recordPath(collection, ordinary), { method: 'DELETE', token })).status, 204);
+                } finally {
+                    await remove(collection, ordinary);
+                }
+            }
+            assert.equal(ok(await patch(cms, superuser, { value: { hero: { title: 'Published' } } })), true);
+        } finally {
+            assert.equal((await remove(collection, cms)).status, 204);
+        }
     });
 
     await test('a tenant session can record a consent event', async () => {

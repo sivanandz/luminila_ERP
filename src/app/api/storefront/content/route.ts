@@ -414,10 +414,20 @@ export async function POST(req: Request) {
         // row or the public site (which reads under the owner) never sees it.
         const tenant = staffSession.accountEmail;
 
+        // PocketBase reserves this key for superuser writes. Reuse the server
+        // client for the database that verified the staff token.
+        const publisher = staffSession.isSuperuser ? pb : client;
+        if (!publisher.authStore.isValid || !publisher.authStore.isSuperuser) {
+            return NextResponse.json(
+                { success: false, error: "Storefront publishing is unavailable." },
+                { status: 503, headers: CORS_HEADERS }
+            );
+        }
+
         // Load existing tenant content from PocketBase
         let existingRecord = null;
         try {
-            existingRecord = await pb.collection("store_settings").getFirstListItem(
+            existingRecord = await publisher.collection("store_settings").getFirstListItem(
                 `key="${PB_KEY}" && account_email="${sanitizeFilter(tenant)}"`
             );
         } catch {}
@@ -460,14 +470,13 @@ export async function POST(req: Request) {
         };
 
         if (existingRecord) {
-            // The store_settings update rule rejects any body carrying
-            // `account_email`; the owner was pinned at create time.
-            await pb.collection("store_settings").update(existingRecord.id, {
+            // The owner was set at create time and the lookup is tenant scoped.
+            await publisher.collection("store_settings").update(existingRecord.id, {
                 value: merged,
                 category: "storefront_content",
             });
         } else {
-            await pb.collection("store_settings").create({
+            await publisher.collection("store_settings").create({
                 key: PB_KEY,
                 value: merged,
                 account_email: tenant,

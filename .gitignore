@@ -110,6 +110,7 @@ scratch/
 %T%/
 .dev-wpp-secret
 /.dev-wpp-secret-*/
+.dev-wpp-catalog-key
 
 # Local-only artifacts
 vault/
