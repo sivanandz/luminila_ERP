@@ -411,6 +411,7 @@ async function main() {
                                 `--http=0.0.0.0:${tenant.port}`,
                                 `--dir=${tenant.dataDir}`,
                                 `--migrationsDir=${path.join(PB_DIR, 'pb_migrations')}`,
+                                `--hooksDir=${path.join(PB_DIR, 'pb_hooks')}`,
                             ],
                             {
                                 cwd: PB_DIR,

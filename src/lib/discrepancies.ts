@@ -160,175 +160,19 @@ export async function resolveStockDiscrepancy(
     discrepancyId: string,
     resolution: ResolveDiscrepancyInput
 ): Promise<StockDiscrepancy> {
-    const discrepancy = await pb.collection('stock_discrepancies').getOne<StockDiscrepancy>(discrepancyId);
-
-    const currentTenant = accountScopeEmail();
-    if (currentTenant && (discrepancy as unknown as { account_email?: string }).account_email && (discrepancy as unknown as { account_email?: string }).account_email !== currentTenant) {
-        throw new Error('Access denied: Unauthorized discrepancy record.');
-    }
-
-    if (discrepancy.status === 'resolved') {
-        throw new Error('This discrepancy has already been resolved.');
-    }
-
-    const action = resolution.action || resolution.resolution_action || 'replacement_received';
-    const rawQty = resolution.received_quantity ?? resolution.quantity_received ?? discrepancy.quantity;
-    const requestedQty = Math.max(0, Math.min(Number(rawQty) || 0, discrepancy.quantity));
-
-    // Verify relation integrity before update to avoid PocketBase 400 validation error on orphaned relations
-    let validVariantId: string | null = discrepancy.variant || null;
-    let validProductId: string | null = discrepancy.product || null;
-
-    if (validVariantId) {
-        try {
-            await pb.collection('product_variants').getOne(validVariantId);
-        } catch {
-            validVariantId = null;
+    return pb.send<StockDiscrepancy>(
+        `/api/luminila/discrepancies/${encodeURIComponent(discrepancyId)}/resolve`,
+        {
+            method: 'POST',
+            requestKey: null,
+            body: {
+                action: resolution.action || resolution.resolution_action || 'replacement_received',
+                quantity: resolution.received_quantity ?? resolution.quantity_received,
+                note: resolution.resolution_note,
+                account_email: accountScopeEmail(),
+            },
         }
-    }
-    // `product_variants` has no `sku` column; the SKU lives on the parent product,
-    // so look the product up first and take its stockiest variant.
-    if (!validVariantId && discrepancy.sku) {
-        validVariantId = await findVariantIdByProductSku(discrepancy.sku);
-    }
-
-    if (validProductId) {
-        try {
-            await pb.collection('products').getOne(validProductId);
-        } catch {
-            validProductId = null;
-        }
-    }
-
-    // Claim the flag before touching stock. A full resolve is serialized by the
-    // collection update rule (status must still be "active", so the loser gets a
-    // 404). A partial resolve keeps the record active, so it needs an explicit
-    // claim: re-read the remaining quantity, write it, then verify the write
-    // survived. A concurrent resolver that overwrote it forces a retry from the
-    // value it left behind, so the same units are never credited twice (BIZ-14).
-    let updated: StockDiscrepancy | null = null;
-    let claimedQty = 0;
-    let remainingAfter = 0;
-    let fullyResolved = false;
-
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-        const fresh = await pb.collection('stock_discrepancies').getOne<StockDiscrepancy>(discrepancyId);
-        if (fresh.status === 'resolved') {
-            throw new Error('This discrepancy has already been resolved.');
-        }
-        const claimQty = Math.max(0, Math.min(requestedQty, fresh.quantity));
-        const remainingQty = Math.max(0, fresh.quantity - claimQty);
-        const isFullyResolved = remainingQty === 0;
-
-        const updatePayload: Record<string, unknown> = {
-            resolved_by: resolution.resolved_by || 'Staff',
-            resolution_note: resolution.resolution_note || '',
-        };
-
-        if (isFullyResolved) {
-            updatePayload.status = 'resolved';
-            updatePayload.resolved_at = new Date().toISOString();
-            updatePayload.resolution_action = action;
-        } else {
-            // Partially recovered: only the restored units leave quarantine.
-            updatePayload.quantity = remainingQty;
-        }
-
-        // If the stored relation points to a deleted entity, sanitize or link to recovered variant
-        if (validVariantId !== discrepancy.variant) {
-            updatePayload.variant = validVariantId;
-        }
-        if (validProductId !== discrepancy.product) {
-            updatePayload.product = validProductId;
-        }
-
-        try {
-            updated = (await pb.collection('stock_discrepancies').update(discrepancyId, updatePayload)) as unknown as StockDiscrepancy;
-        } catch (err) {
-            if ((err as { status?: number })?.status === 404) {
-                throw new Error('This discrepancy has already been resolved.');
-            }
-            throw err;
-        }
-
-        // Verify the claim landed; otherwise retry from the fresh quantity.
-        const verified = await pb.collection('stock_discrepancies').getOne<StockDiscrepancy>(discrepancyId);
-        if (isFullyResolved ? verified.status === 'resolved' : verified.quantity === remainingQty) {
-            claimedQty = claimQty;
-            remainingAfter = remainingQty;
-            fullyResolved = isFullyResolved;
-            break;
-        }
-        updated = null;
-    }
-
-    if (!updated) {
-        throw new Error('The discrepancy was modified by another request; please retry the resolution.');
-    }
-
-    const accountEmail = accountScopeEmail();
-
-    // If replacement arrived or item repaired, restore to available inventory stock
-    if (action === 'replacement_received' || action === 'repaired') {
-        if (claimedQty > 0 && validVariantId) {
-            try {
-                await pb.collection('product_variants').update(validVariantId, {
-                    'stock_level+': claimedQty,
-                });
-            } catch (err) {
-                // The claimed flag can no longer be reverted via the API (the update
-                // rule requires status = "active"), so surface the mismatch clearly.
-                const detail = err instanceof Error ? err.message : String(err);
-                throw new Error(`Flag marked resolved but stock restore failed — adjust variant stock manually. ${detail}`);
-            }
-
-            await pb.collection('stock_movements').create({
-                account_email: accountEmail,
-                variant: validVariantId,
-                movement_type: 'restock',
-                quantity: claimedQty,
-                reference_id: discrepancyId,
-                source: 'replacement_arrival',
-                notes: `Replacement received (${claimedQty} units) for SKU ${discrepancy.sku}. ${fullyResolved ? 'Flag resolved' : `Flag still active for ${remainingAfter} quarantined units`} by ${resolution.resolved_by || 'Staff'}. Note: ${resolution.resolution_note || 'Returned to sellable stock'}`,
-            }).catch(err => console.warn('Failed to log stock movement for replacement:', err));
-        } else if (claimedQty > 0 && !validVariantId) {
-            console.warn(`Discrepancy ${discrepancyId} resolved, but associated SKU ${discrepancy.sku} has no matching inventory variant to restore stock to.`);
-        }
-    } else if (action === 'written_off') {
-        if (validVariantId) {
-            await pb.collection('stock_movements').create({
-                account_email: accountEmail,
-                variant: validVariantId,
-                movement_type: 'adjustment',
-                quantity: 0,
-                reference_id: discrepancyId,
-                source: 'discrepancy_write_off',
-                notes: `Discrepancy written off permanently (${claimedQty} units of ${discrepancy.sku}${fullyResolved ? '' : `, ${remainingAfter} units still quarantined`}). Reason: ${resolution.resolution_note || 'Damaged beyond repair'}`,
-            }).catch(err => console.warn('Failed to log stock movement for write off:', err));
-        }
-    }
-
-    return updated;
-}
-
-/** Resolve the parent product by SKU, then return one of its variants (prefers stocked). */
-async function findVariantIdByProductSku(sku: string): Promise<string | null> {
-    const tenant = accountScopeEmail();
-    const tenantFilter = tenant ? ` && account_email = "${sanitizeFilter(tenant)}"` : '';
-    const safeSku = sanitizeFilter(sku);
-    try {
-        const product = await pb
-            .collection('products')
-            .getFirstListItem<{ id: string }>(`sku = "${safeSku}"${tenantFilter}`);
-        const variant = await pb
-            .collection('product_variants')
-            .getFirstListItem<{ id: string }>(`product = "${sanitizeFilter(product.id)}"${tenantFilter}`, {
-                sort: '-stock_level',
-            });
-        return variant?.id || null;
-    } catch {
-        return null;
-    }
+    );
 }
 
 /**

@@ -496,6 +496,11 @@ fn spawn_pocketbase(app: &tauri::AppHandle, port: u16) -> Result<Child, String> 
         .resolve("pocketbase/pb_migrations", BaseDirectory::Resource)
         .map_err(|e| format!("resolve PocketBase migrations: {}", e))?;
 
+    let hooks = app
+        .path()
+        .resolve("pocketbase/pb_hooks", BaseDirectory::Resource)
+        .map_err(|e| format!("resolve PocketBase hooks: {}", e))?;
+
     let data_dir = app
         .path()
         .app_data_dir()
@@ -509,6 +514,7 @@ fn spawn_pocketbase(app: &tauri::AppHandle, port: u16) -> Result<Child, String> 
         .arg(format!("--http=127.0.0.1:{}", port))
         .arg(format!("--dir={}", data_dir.display()))
         .arg(format!("--migrationsDir={}", migrations.display()))
+        .arg(format!("--hooksDir={}", hooks.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
