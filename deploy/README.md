@@ -58,7 +58,7 @@ sudo -u luminila curl -L -o /tmp/pb.zip \
   https://github.com/pocketbase/pocketbase/releases/download/v0.25.0/pocketbase_0.25.0_linux_amd64.zip
 sudo -u luminila unzip -o -j /tmp/pb.zip pocketbase -d /opt/luminila/pocketbase
 sudo chmod +x /opt/luminila/pocketbase/pocketbase
-sudo -u luminila cp -r pocketbase/pb_migrations /opt/luminila/pocketbase/pb_migrations
+sudo -u luminila cp -r pocketbase/pb_migrations pocketbase/pb_hooks /opt/luminila/pocketbase/
 
 # environment (ERP + Storefront)
 sudo install -m 600 deploy/env.example /etc/luminila/env
@@ -94,8 +94,17 @@ sudo systemctl enable --now luminila-pocketbase luminila-next luminila-storefron
 systemctl status luminila-pocketbase luminila-next luminila-storefront luminila-whatsapp
 ```
 
-PocketBase applies `pb_migrations` on start, so the database schema follows the
-repository.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f173a16e6440345fda97091636fc8c6a51c69a2d2cbb9870689a84108fd0e7e4 -->
+
+PocketBase applies `pb_migrations` on start. Repeat the copy command above
+before restarting PocketBase after an update so the migrations and hooks stay
+in sync. PocketBase loads `pb_hooks` next to `pb_data` by default. For an
+instance whose data directory lives elsewhere, pass `--hooksDir` with the
+deployed hooks path. The discrepancy resolution endpoint requires these hooks.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## 4. Public ingress — Cloudflare Tunnel (storefront only)
 

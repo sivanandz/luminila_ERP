@@ -40,6 +40,7 @@ import { pb } from "@/lib/pocketbase";
 
 interface DiscrepancyModalProps {
     isOpen: boolean;
+    canManage: boolean;
     onClose: () => void;
     preselectedProduct?: {
         id: string;
@@ -53,6 +54,7 @@ interface DiscrepancyModalProps {
 
 export function DiscrepancyModal({
     isOpen,
+    canManage,
     onClose,
     preselectedProduct,
     onStockUpdated,
@@ -154,7 +156,7 @@ export function DiscrepancyModal({
         if (isOpen) {
             loadDiscrepancies();
             loadVendors();
-            if (preselectedProduct) {
+            if (preselectedProduct && canManage) {
                 setSku(preselectedProduct.sku);
                 setProductName(preselectedProduct.name);
                 setProductId(preselectedProduct.id);
@@ -182,7 +184,7 @@ export function DiscrepancyModal({
                 setActiveTab("active_list");
             }
         }
-    }, [isOpen, preselectedProduct]);
+    }, [isOpen, preselectedProduct, canManage]);
 
     const loadDiscrepancies = async () => {
         setLoadingList(true);
@@ -214,6 +216,7 @@ export function DiscrepancyModal({
 
     const handleFlagSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (!canManage) return;
         const numQty = parseInt(quantity, 10);
         if (!numQty || numQty <= 0) {
             toast.error("Please enter a valid quantity (at least 1)");
@@ -283,7 +286,7 @@ export function DiscrepancyModal({
     };
 
     const handleResolveSubmit = async () => {
-        if (!resolvingItem) return;
+        if (!canManage || !resolvingItem) return;
         const numQty = parseInt(resolveQty, 10);
         if (!numQty || numQty <= 0) {
             toast.error("Please enter a valid quantity (at least 1)");
@@ -297,7 +300,7 @@ export function DiscrepancyModal({
                 received_quantity: numQty,
                 resolution_note: resolveNote,
             });
-            const remaining = Number(updated?.quantity) || 0;
+            const remaining = updated.status === "active" ? updated.quantity : 0;
 
             if (resolveAction === "replacement_received" || resolveAction === "repaired") {
                 toast.success(
@@ -352,17 +355,19 @@ export function DiscrepancyModal({
 
                     {/* Navigation Tabs */}
                     <div className="flex gap-2 mt-4">
-                        <button
-                            type="button"
-                            onClick={() => setActiveTab("flag")}
-                            className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors ${
-                                activeTab === "flag"
-                                    ? "bg-slate-900 text-white shadow-sm"
-                                    : "bg-slate-200/80 text-slate-700 hover:bg-slate-300"
-                            }`}
-                        >
-                            + Flag Stock Discrepancy
-                        </button>
+                        {canManage && (
+                            <button
+                                type="button"
+                                onClick={() => setActiveTab("flag")}
+                                className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors ${
+                                    activeTab === "flag"
+                                        ? "bg-slate-900 text-white shadow-sm"
+                                        : "bg-slate-200/80 text-slate-700 hover:bg-slate-300"
+                                }`}
+                            >
+                                + Flag Stock Discrepancy
+                            </button>
+                        )}
                         <button
                             type="button"
                             onClick={() => {
@@ -387,7 +392,7 @@ export function DiscrepancyModal({
 
                 {/* Tab Content */}
                 <div className="flex-1 overflow-y-auto p-6">
-                    {activeTab === "flag" ? (
+                    {canManage && activeTab === "flag" ? (
                         <form onSubmit={handleFlagSubmit} className="space-y-4">
                             {/* Product Info Banner */}
                             <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-lg flex items-center justify-between">
@@ -684,13 +689,15 @@ export function DiscrepancyModal({
                                             </div>
 
                                             {/* Action Button */}
-                                            <Button
-                                                onClick={() => openResolveModal(item)}
-                                                className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold gap-1.5 shadow-sm"
-                                            >
-                                                <PackageCheck className="w-3.5 h-3.5" />
-                                                <span>Replacement Arrived / Resolve</span>
-                                            </Button>
+                                            {canManage && (
+                                                <Button
+                                                    onClick={() => openResolveModal(item)}
+                                                    className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold gap-1.5 shadow-sm"
+                                                >
+                                                    <PackageCheck className="w-3.5 h-3.5" />
+                                                    <span>Replacement Arrived / Resolve</span>
+                                                </Button>
+                                            )}
                                         </div>
                                     ))}
                                 </div>
@@ -701,7 +708,7 @@ export function DiscrepancyModal({
             </DialogContent>
 
             {/* Resolution Sub-Dialog */}
-            {resolvingItem && (
+            {canManage && resolvingItem && (
                 <Dialog open={!!resolvingItem} onOpenChange={() => setResolvingItem(null)}>
                     <DialogContent className="max-w-md bg-white text-slate-900">
                         <DialogHeader>
