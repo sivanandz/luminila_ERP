@@ -4,7 +4,7 @@
  */
 
 import ExcelJS from 'exceljs';
-import { accountScopeEmail, getCurrentTenantEmail, pb, sanitizeFilter } from './pocketbase';
+import { accountScopeEmail, getCurrentTenantEmail, isSuperuserAuth, pb, sanitizeFilter } from './pocketbase';
 import { calculateLandedUnitCosts, reconcilePOWithInwardBatch, decodePOMetadata } from './purchase';
 import { nextSku } from './quick-product';
 
@@ -814,6 +814,14 @@ export async function parseInventoryImportFile(
     };
 }
 
+/** Check the same live grant used by PocketBase before offering or starting an import. */
+export async function canBulkImportInventory(pbClient = pb): Promise<boolean> {
+    if (!pbClient.authStore.isValid) return false;
+    if (isSuperuserAuth(pbClient)) return true;
+    const grants = await pbClient.collection('product_create_grants').getList(1, 1);
+    return grants.items.length > 0;
+}
+
 /**
  * Ingests validated rows into PocketBase database with multi-tenant scoping.
  */
@@ -841,6 +849,9 @@ export async function commitBulkInventoryImport(
     // accountScopeEmail() returns '' instead, so refuse to import unscoped.
     const accountEmail = accountScopeEmail() || (pbClient.authStore.model as { email?: string } | null)?.email || '';
     if (!accountEmail) throw new Error('Bulk import requires a signed-in tenant.');
+    if (!(await canBulkImportInventory(pbClient))) {
+        throw new Error('Bulk import requires permission to create products.');
+    }
     const importedProducts: { id: string; name: string; sku: string; stock: number; cost_price?: number }[] = [];
     const errors: { rowNumber: number; error: string }[] = [];
 

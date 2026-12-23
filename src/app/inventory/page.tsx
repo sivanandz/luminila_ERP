@@ -169,7 +169,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Archive, MoreVertical, RotateCcw, ShieldCheck } from "lucide-react";
 import { pb, accountScopeEmail } from "@/lib/pocketbase";
-import { downloadInventoryTemplate } from "@/lib/excel-import";
+import { canBulkImportInventory, downloadInventoryTemplate } from "@/lib/excel-import";
+import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
 
 // UI Product interface (flat structure)
@@ -223,6 +224,21 @@ function InventoryContent() {
     const isTenantOwner = user?.collectionName === "users" && user.email === (user.account_email || user.email);
     const canManageDiscrepancies = !permissionsLoading && (isTenantOwner || hasPermission("inventory", "update"));
     const canDeleteProducts = () => isAdmin || hasPermission("inventory", "delete");
+    const { user: importUser, isValid } = useAuth();
+    const importUserId = importUser?.id;
+    const [importGrantUserId, setImportGrantUserId] = useState<string>();
+    const canImportProducts = isValid && !!importUserId && importGrantUserId === importUserId;
+
+    useEffect(() => {
+        if (!isValid || !importUserId) return;
+        let cancelled = false;
+        canBulkImportInventory().then((allowed) => {
+            if (!cancelled) setImportGrantUserId(allowed ? importUserId : undefined);
+        }).catch(() => {
+            if (!cancelled) setImportGrantUserId(undefined);
+        });
+        return () => { cancelled = true; };
+    }, [isValid, importUserId]);
     const [activeInwardPo, setActiveInwardPo] = useState<string>("");
 
     useEffect(() => {
@@ -1276,13 +1292,15 @@ function InventoryContent() {
                                 </div>
                             </div>
                             <div className="flex items-center gap-2 self-end md:self-auto">
-                                <Button
-                                    size="sm"
-                                    onClick={() => setShowBulkImportModal(true)}
-                                    className="bg-teal-600 hover:bg-teal-500 text-white font-semibold text-xs h-8 px-3 flex items-center gap-1.5 shadow-md"
-                                >
-                                    <Upload size={14} /> Bulk Upload Sheet
-                                </Button>
+                                {canImportProducts && (
+                                    <Button
+                                        size="sm"
+                                        onClick={() => setShowBulkImportModal(true)}
+                                        className="bg-teal-600 hover:bg-teal-500 text-white font-semibold text-xs h-8 px-3 flex items-center gap-1.5 shadow-md"
+                                    >
+                                        <Upload size={14} /> Bulk Upload Sheet
+                                    </Button>
+                                )}
                                 <Button
                                     size="sm"
                                     onClick={() => {
@@ -1489,10 +1507,12 @@ function InventoryContent() {
                                     <DropdownMenuSeparator />
                                     <DropdownMenuGroup>
                                     <DropdownMenuLabel>Inventory</DropdownMenuLabel>
-                                    <DropdownMenuItem onClick={() => setShowBulkImportModal(true)}>
-                                        <Upload size={14} />
-                                        Import from Excel
-                                    </DropdownMenuItem>
+                                    {canImportProducts && (
+                                        <DropdownMenuItem onClick={() => setShowBulkImportModal(true)}>
+                                            <Upload size={14} />
+                                            Import from Excel
+                                        </DropdownMenuItem>
+                                    )}
                                     <DropdownMenuItem onClick={() => setShowPasteList(true)}>
                                         <ClipboardPaste size={14} />
                                         Paste a product list
@@ -2748,7 +2768,7 @@ function InventoryContent() {
 
             {/* Bulk Inventory Excel / CSV Import Modal */}
             <BulkInventoryImportModal
-                isOpen={showBulkImportModal}
+                isOpen={canImportProducts && showBulkImportModal}
                 onClose={() => setShowBulkImportModal(false)}
                 onImportSuccess={fetchProducts}
                 defaultPoReference={activeInwardPo || undefined}

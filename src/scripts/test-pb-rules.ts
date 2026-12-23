@@ -133,7 +133,7 @@ async function main(): Promise<void> {
         roleId[name] = await ensureRole(name, name === 'Custom Clerk' ? A : '');
     }
     for (const [name, permissions] of Object.entries({
-        Manager: { settings: ['read'], products: ['create'] },
+        Manager: { settings: ['read'], products: ['create'], purchase_orders: ['create'] },
         'Custom Clerk': { settings: ['read', 'update'] },
     })) {
         const reply = await api(recordPath('roles', roleId[name]), {
@@ -230,6 +230,39 @@ async function main(): Promise<void> {
     const matrix: Record<string, Record<string, string>> = {};
 
     if (!snapshot) {
+        await test('product creation and import grant require products:create in the current tenant', async () => {
+            const assertAccess = async (persona: string, canCreateInTenantA: boolean, hasGrant = canCreateInTenantA) => {
+                const token = tokens[persona];
+                const grants = await api('/api/collections/product_create_grants/records', { token });
+                assert.equal(grants.status, 200);
+                assert.equal(grants.data.items?.length, hasGrant ? 1 : 0, `${persona}: visible import grants`);
+
+                const body = { ...(await minimalRecord('products', A)), is_active: true };
+                const reply = await create('products', body, token);
+                if (ok(reply)) await remove('products', pbId(reply.data.id));
+                assert.equal(reply.status, canCreateInTenantA ? 200 : 400, `${persona}: product create`);
+            };
+
+            for (const persona of ['owner', 'admin', 'manager']) await assertAccess(persona, true);
+            for (const persona of ['staff', 'viewer', 'norole', 'custom']) await assertAccess(persona, false);
+            await assertAccess('adminB', false, true);
+
+            try {
+                for (const [permission, allowed] of [['create', false], [['read', 'create'], true], [['read'], false]] as const) {
+                    const updated = await api(recordPath('roles', roleId['Custom Clerk']), {
+                        method: 'PATCH', token: superuser, body: { permissions: { products: permission } },
+                    });
+                    assert.equal(updated.status, 200);
+                    await assertAccess('custom', allowed);
+                }
+            } finally {
+                const restored = await api(recordPath('roles', roleId['Custom Clerk']), {
+                    method: 'PATCH', token: superuser, body: { permissions: { settings: ['read', 'update'] } },
+                });
+                assert.equal(restored.status, 200);
+            }
+        });
+
         await test('purchase order and line creation require a tenant procurement grant', async () => {
             const assertCreate = async (persona: string, allowed: boolean) => {
                 for (const collection of ['purchase_orders', 'purchase_order_items']) {
