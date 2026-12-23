@@ -298,6 +298,62 @@ async function main(): Promise<void> {
         assert.equal(ok(rekeyed), false, `a Viewer re-keyed its row to gateway_secrets (${rekeyed.status})`);
     });
 
+    await test('store_settings: inventory settings require tenant write authority', async () => {
+        const collection = 'store_settings';
+        const keys = ['omnichannel_buffer_configs', 'product_gallery_angles'];
+        const ordinary = `ordinary_${runTag}`;
+        const ordinaryRow = await create(collection, { key: ordinary, account_email: A }, tokens.viewer);
+        assert.equal(ordinaryRow.status, 200, 'unrelated settings retain their existing write rules');
+        const ordinaryPath = recordPath(collection, pbId(ordinaryRow.data.id));
+
+        const settingsEditor = await ensureUser('a.settings@tenant.test', A);
+        const settingsRole = await create('roles', {
+            name: `Settings Editor ${runTag}`, account_email: A, permissions: { settings: ['update'] },
+        });
+        const inventoryRole = await create('roles', {
+            name: `Inventory Editor ${runTag}`, account_email: A, permissions: { inventory: ['update'] },
+        });
+        // Multiple assigned roles must still grant permissions from one matching link.
+        for (const [user, role] of [[settingsEditor, settingsRole], [await ensureUser(PERSONAS.custom.email, A), inventoryRole]] as const) {
+            const link = await create('user_roles', { user, role: pbId(role.data.id), account_email: A });
+            assert.equal(link.status, 200);
+        }
+        const settingsToken = String((await api(`/api/collections/users/impersonate/${settingsEditor}`, {
+            method: 'POST', token: superuser, body: { duration: 3600 },
+        })).data.token ?? '');
+        assert.ok(settingsToken);
+
+        for (const key of keys) {
+            const body = { key, account_email: A, category: 'inventory', value: {} };
+            for (const [label, token] of Object.entries({
+                owner: tokens.owner, admin: tokens.admin, inventory: tokens.custom, settings: settingsToken,
+            })) {
+                const inserted = await create(collection, body, token);
+                assert.equal(inserted.status, 200, `${label} create ${key}: ${JSON.stringify(inserted.data)}`);
+                const path = recordPath(collection, pbId(inserted.data.id));
+                assert.equal((await api(path, { method: 'PATCH', token, body: { value: { updated: true } } })).status, 200,
+                    `${label} value-only update of ${key}`);
+                assert.equal((await api(path, { method: 'DELETE', token })).status, 204, `${label} delete ${key}`);
+            }
+
+            const seeded = await create(collection, body);
+            const path = recordPath(collection, pbId(seeded.data.id));
+            assert.equal((await api(path, { token: tokens.viewer })).status, 200, `Viewer can read ${key}`);
+            for (const persona of ['viewer', 'norole', 'adminB']) {
+                const token = tokens[persona];
+                assert.equal((await create(collection, body, token)).status, 400, `${persona} create ${key}`);
+                assert.equal((await api(path, { method: 'PATCH', token, body: { value: { updated: true } } })).status, 404);
+                assert.equal((await api(path, { method: 'PATCH', token, body: { key: ordinary } })).status, 404);
+                assert.equal((await api(path, { method: 'DELETE', token })).status, 404);
+                assert.equal((await api(ordinaryPath, { method: 'PATCH', token, body: { key } })).status, 404);
+            }
+            assert.equal((await api(ordinaryPath, { method: 'PATCH', token: settingsToken, body: { key } })).status, 200);
+            assert.equal((await api(ordinaryPath, { method: 'PATCH', token: settingsToken, body: { key: ordinary } })).status, 200);
+            await remove(collection, pbId(seeded.data.id));
+        }
+        await remove(collection, pbId(ordinaryRow.data.id));
+    });
+
     await test('a tenant session can record a consent event', async () => {
         const reply = await create('consent_events', await minimalRecord('consent_events', A), tokens.staff);
         if (ok(reply)) await remove('consent_events', pbId(reply.data.id));

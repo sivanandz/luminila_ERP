@@ -218,7 +218,13 @@ function InventoryContent() {
     const searchParams = useSearchParams();
     // PG-19: destructive handlers re-check the permission; hiding the button is
     // not a security boundary.
-    const { hasPermission, isAdmin } = usePermissions();
+    const { hasPermission, isAdmin, loading: permissionsLoading } = usePermissions();
+    const email = pb.authStore.model?.email;
+    const canWriteInventorySettings = !permissionsLoading && (
+        (Boolean(email) && email === accountScopeEmail()) ||
+        hasPermission("inventory", "update") ||
+        hasPermission("settings", "update")
+    );
     const canDeleteProducts = () => isAdmin || hasPermission("inventory", "delete");
     const [activeInwardPo, setActiveInwardPo] = useState<string>("");
 
@@ -934,7 +940,7 @@ function InventoryContent() {
                 }
             }
 
-            if (savedProductId) {
+            if (savedProductId && canWriteInventorySettings) {
                 const anglesToSave =
                     Object.keys(newProduct.gallery_angles || {}).length > 0
                         ? newProduct.gallery_angles
@@ -1133,6 +1139,7 @@ function InventoryContent() {
     };
 
     const handleOpenBufferModal = async () => {
+        if (!canWriteInventorySettings) return;
         setShowBufferModal(true);
         try {
             const configs = await loadChannelBufferConfigs();
@@ -1143,6 +1150,7 @@ function InventoryContent() {
     };
 
     const handleSaveBufferConfigs = async () => {
+        if (!canWriteInventorySettings) return;
         setBufferSaving(true);
         try {
             await saveChannelBufferConfigs(bufferConfigs);
@@ -1466,7 +1474,7 @@ function InventoryContent() {
                                         <ArrowRightLeft size={14} />
                                         Transfer stock
                                     </DropdownMenuItem>
-                                    <DropdownMenuItem onClick={() => void handleOpenBufferModal()}>
+                                    <DropdownMenuItem disabled={!canWriteInventorySettings} onClick={() => void handleOpenBufferModal()}>
                                         <ShieldCheck size={14} className="text-emerald-400" />
                                         Omnichannel safety buffers
                                     </DropdownMenuItem>
@@ -1987,6 +1995,7 @@ function InventoryContent() {
                                             >
                                                 <button
                                                     type="button"
+                                                    disabled={!canWriteInventorySettings}
                                                     onClick={() => {
                                                         setProductShotType(slot);
                                                         setShowPhotoModal(true);
@@ -2006,6 +2015,7 @@ function InventoryContent() {
                                                     {slotImg && (
                                                         <button
                                                             type="button"
+                                                            disabled={!canWriteInventorySettings}
                                                             onClick={() => {
                                                                 setNewProduct((prev) => {
                                                                     const nextAngles = mergeProductAngle(prev.gallery_angles, slot, "");
@@ -2598,6 +2608,11 @@ function InventoryContent() {
                 productSku={newProduct.sku}
                 productName={newProduct.name}
                 onPhotoSelected={(imageData, shotType) => {
+                    if (!canWriteInventorySettings) {
+                        setNewProduct(prev => ({ ...prev, image_url: imageData }));
+                        setShowPhotoModal(false);
+                        return;
+                    }
                     setNewProduct(prev => {
                         const nextAngles = mergeProductAngle(prev.gallery_angles, shotType, imageData);
                         return {
@@ -2613,7 +2628,7 @@ function InventoryContent() {
             />
 
             {/* Omnichannel Safety Buffer Configuration Modal */}
-            <Dialog open={showBufferModal} onOpenChange={setShowBufferModal}>
+            <Dialog open={showBufferModal && canWriteInventorySettings} onOpenChange={setShowBufferModal}>
                 <DialogContent className="bg-surface-navy border-surface-hover text-white max-w-lg">
                     <DialogHeader>
                         <DialogTitle className="flex items-center gap-2 text-white">
@@ -2688,7 +2703,7 @@ function InventoryContent() {
                         </Button>
                         <Button
                             type="button"
-                            disabled={bufferSaving}
+                            disabled={bufferSaving || !canWriteInventorySettings}
                             onClick={() => void handleSaveBufferConfigs()}
                         >
                             {bufferSaving ? "Saving..." : "Save Buffers"}
