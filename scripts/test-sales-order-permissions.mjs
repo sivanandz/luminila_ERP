@@ -17,7 +17,7 @@ const binary = process.argv[2];
 assert(binary, "Pass the PocketBase 0.25.0 executable path");
 const dir = await mkdtemp(join(tmpdir(), "order-permissions-"));
 const password = randomUUID();
-const flags = [`--dir=${dir}`, `--migrationsDir=${resolve("pocketbase/pb_migrations")}`];
+const flags = [`--dir=${dir}`, `--migrationsDir=${resolve("pocketbase/pb_migrations")}`, `--hooksDir=${resolve("pocketbase/pb_hooks")}`];
 const tenant = "store@example.test";
 const otherTenant = "other@example.test";
 const rootEmail = "test-admin@example.test";
@@ -53,12 +53,12 @@ try {
     assert(ready, "PocketBase did not become ready");
     const admin = await client(url, "_superusers", rootEmail);
     const roles = admin.collection("roles");
-    async function user(name, permissions, roleTenant = tenant) {
+    async function user(name, permissions, roleTenant = tenant, isSystem = false) {
         const email = `${name}@example.test`;
         const record = await admin.collection("users").create({
             email, password, passwordConfirm: password, verified: true, is_active: true, account_email: tenant,
         });
-        const role = await roles.create({ name, permissions: { sales: permissions }, account_email: roleTenant });
+        const role = await roles.create({ name, permissions: { sales: permissions }, account_email: roleTenant, is_system: isSystem });
         await admin.collection("user_roles").create({ user: record.id, role: role.id, account_email: tenant });
         return client(url, "users", email);
     }
@@ -118,7 +118,86 @@ try {
     });
     assert.equal((await orders(editor).update(cod.id, settlement)).payment_status, "PAID");
     await forbidden(orders(editor).update(cod.id, { cod_reference: "modified" }), 404);
-    console.log("Sales order permission and payment transition checks passed.");
+    const deduct = (who, id, action) => who.send(`/api/luminila/orders/${id}/deduct-stock`, {
+        method: "POST", body: { action }, requestKey: null,
+    });
+    const variants = admin.collection("product_variants");
+    const deductions = admin.collection("order_stock_deductions");
+    const movements = admin.collection("stock_movements");
+    const forOrder = (field, id) => admin.filter(`${field} = {:id}`, { id });
+    const draft = await orders(admin).create({ ...makeOrder, status: "draft" });
+    await items(admin).create({ ...validLine, order: draft.id });
+    await variants.update(variant.id, { stock_level: 3 });
+    const secondVariant = await variants.create({
+        product: product.id, variant_name: "Other", account_email: tenant, stock_level: 0,
+    });
+    await items(admin).create({ ...validLine, order: draft.id, variant: secondVariant.id });
+    const stocklessEditor = await user("order-editor-without-stock", ["update"], tenant, true);
+    assert.equal((await orders(stocklessEditor).getOne(draft.id)).id, draft.id);
+    await orders(stocklessEditor).update(draft.id, { notes: "Order editor can edit notes" });
+    await stocklessEditor.collection("activity_logs").create({
+        account_email: tenant, entity_type: "sales_order", entity_id: draft.id, action: "view",
+    });
+    await forbidden(stocklessEditor.collection("order_stock_deductions").create({ order: draft.id }), 403);
+    await forbidden(editor.collection("order_stock_deductions").create({ order: draft.id }), 403);
+    await forbidden(deduct(viewer, draft.id, "confirm"), 403);
+    await forbidden(deduct(stocklessEditor, draft.id, "confirm"), 403);
+    await forbidden(deduct(editor, foreignOrder.id, "confirm"), 404);
+
+    // A shortage on either line must leave all stock, the ledger, the marker
+    // and the order unchanged. Retrying after restock must work.
+    await forbidden(deduct(editor, draft.id, "confirm"), 400);
+    assert.equal((await orders(admin).getOne(draft.id)).status, "draft");
+    assert.equal((await variants.getOne(variant.id)).stock_level, 3);
+    assert.equal((await deductions.getFullList({ filter: forOrder("order", draft.id) })).length, 0);
+    assert.equal((await movements.getFullList({ filter: forOrder("reference_id", draft.id) })).length, 0);
+    await variants.update(secondVariant.id, { stock_level: 3 });
+
+    await Promise.all([deduct(editor, draft.id, "confirm"), deduct(editor, draft.id, "confirm")]);
+    assert.equal((await orders(admin).getOne(draft.id)).status, "confirmed");
+    assert.equal((await variants.getOne(variant.id)).stock_level, 2);
+    assert.equal((await variants.getOne(secondVariant.id)).stock_level, 2);
+    assert.equal((await deductions.getFullList({ filter: forOrder("order", draft.id) })).length, 1);
+    await forbidden(editor.collection("order_stock_deductions").getList(), 403);
+    const posted = await movements.getFullList({ filter: forOrder("reference_id", draft.id) });
+    assert.deepEqual(posted.map((movement) => movement.quantity), [-1, -1]);
+    assert(posted.every((movement) => movement.account_email === tenant && movement.source === "pos"));
+
+    const invoiceDraft = await orders(admin).create({ ...makeOrder, status: "draft" });
+    await items(admin).create({ ...validLine, order: invoiceDraft.id });
+    await deduct(editor, invoiceDraft.id, "invoice");
+    await deduct(editor, invoiceDraft.id, "invoice");
+    assert.equal((await orders(admin).getOne(invoiceDraft.id)).status, "draft");
+    await deduct(editor, invoiceDraft.id, "confirm");
+    assert.equal((await variants.getOne(variant.id)).stock_level, 1);
+    assert.equal((await movements.getFullList({ filter: forOrder("reference_id", invoiceDraft.id) })).length, 1);
+
+    const bundle = await admin.collection("products").create({
+        name: "Test bundle", sku: "BUNDLE", account_email: tenant, is_bundle: true,
+        bundle_items: [{ product_id: product.id, variant_id: variant.id, quantity: 1 }],
+    });
+    const estimate = await orders(admin).create({ ...makeOrder, status: "draft", order_type: "estimate" });
+    const bundleVariant = await variants.create({ product: bundle.id, variant_name: "Bundle", account_email: tenant });
+    await items(admin).create({ ...makeItem, order: estimate.id, product: bundle.id, variant: bundleVariant.id });
+    await deduct(editor, estimate.id, "estimate");
+    assert.equal((await orders(admin).getOne(estimate.id)).order_type, "sales_order");
+    assert.equal((await variants.getOne(variant.id)).stock_level, 0);
+
+    const proforma = await orders(admin).create({ ...makeOrder, status: "sent", order_type: "proforma" });
+    await items(admin).create({ ...validLine, order: proforma.id, variant: secondVariant.id });
+    await deduct(editor, proforma.id, "proforma");
+    assert.equal((await orders(admin).getOne(proforma.id)).status, "confirmed");
+    assert.equal((await variants.getOne(secondVariant.id)).stock_level, 1);
+    const historicDraft = await orders(admin).create({ ...makeOrder, status: "draft" });
+    await items(admin).create({ ...validLine, order: historicDraft.id, variant: secondVariant.id });
+    await movements.create({
+        account_email: tenant, variant: secondVariant.id, reference_id: historicDraft.id,
+        movement_type: "sale", source: "pos", quantity: -1,
+    });
+    await forbidden(deduct(editor, historicDraft.id, "confirm"), 400);
+    assert.equal((await orders(admin).getOne(historicDraft.id)).status, "draft");
+    assert.equal((await variants.getOne(secondVariant.id)).stock_level, 1);
+    console.log("Sales order permissions, payment transitions, and transactional stock deductions passed.");
 } catch (error) {
     if (serverLog) console.error(serverLog);
     throw error;

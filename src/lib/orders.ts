@@ -302,7 +302,7 @@ export async function createOrder(data: OrderInput) {
 }
 
 /** Stable 15-char id for an idempotency claim on an order's stock side effects. */
-function stockClaimId(orderId: string, action: 'deduct' | 'restore'): string {
+function restoreStockClaimId(orderId: string): string {
     const hash = (input: string, seed: number) => {
         let value = seed >>> 0;
         for (let index = 0; index < input.length; index += 1) {
@@ -311,7 +311,7 @@ function stockClaimId(orderId: string, action: 'deduct' | 'restore'): string {
         }
         return value >>> 0;
     };
-    const key = `${action}:${orderId}`;
+    const key = `restore:${orderId}`;
     const first = hash(key, 2166136261).toString(36);
     const second = hash(key, 3339675911).toString(36);
     return `stk${`${first}${second}`.padStart(12, '0').slice(0, 12)}`;
@@ -331,23 +331,17 @@ function isDuplicateIdError(error: unknown): boolean {
     return typeof candidate.message === 'string' && /already (in use|exists)/i.test(candidate.message);
 }
 
-/**
- * Atomically claim one stock side effect per order (O-09). The deterministic
- * id makes two concurrent confirm/convert (or cancel) calls contend on the same
- * row: exactly one creates it; the loser sees a duplicate-id conflict and skips
- * the write. A real fault is rethrown — a stock write is never skipped on a
- * transient error (fail closed).
- */
-async function claimStockAction(orderId: string, action: 'deduct' | 'restore', tenantEmail: string): Promise<boolean> {
+/** Serialize the existing cancellation flow (O-09). */
+async function claimStockRestore(orderId: string, tenantEmail: string): Promise<boolean> {
     try {
         await pb.collection('activity_logs').create({
-            id: stockClaimId(orderId, action),
+            id: restoreStockClaimId(orderId),
             account_email: tenantEmail,
             entity_type: 'order_stock_claim',
             entity_id: orderId,
-            action,
-            description: `Idempotency claim: stock ${action} for order ${orderId}`,
-            metadata: { orderId, action },
+            action: 'restore',
+            description: `Idempotency claim: stock restore for order ${orderId}`,
+            metadata: { orderId, action: 'restore' },
         });
         return true;
     } catch (err) {
@@ -356,44 +350,18 @@ async function claimStockAction(orderId: string, action: 'deduct' | 'restore', t
     }
 }
 
-/** Release a claim so a retry can run after a failed stock write. */
-async function releaseStockClaim(orderId: string, action: 'deduct' | 'restore'): Promise<void> {
-    await pb.collection('activity_logs').delete(stockClaimId(orderId, action)).catch((err) =>
-        console.error(`[orders] Could not release ${action} stock claim for ${orderId}:`, err)
+async function releaseStockRestore(orderId: string): Promise<void> {
+    await pb.collection('activity_logs').delete(restoreStockClaimId(orderId)).catch((err) =>
+        console.error(`[orders] Could not release restore stock claim for ${orderId}:`, err)
     );
 }
 
-/**
- * Deduct stock for an order that has just become a confirmed sales order.
- * Reads its persisted lines so estimates converted later take the same path as
- * directly-created orders (ORD-02).
- */
-async function deductStockForConfirmedOrder(orderId: string, orderNumber: string, tenantEmail: string): Promise<void> {
-    const items = await pb.collection('sales_order_items').getFullList<SalesOrderItemRecord>({
-        filter: `order="${sanitizeFilter(orderId)}"`,
+async function deductOrderStock(orderId: string, action: 'confirm' | 'estimate' | 'proforma' | 'invoice', db = pb): Promise<void> {
+    await db.send(`/api/luminila/orders/${encodeURIComponent(orderId)}/deduct-stock`, {
+        method: 'POST',
+        body: { action },
+        requestKey: null,
     });
-    const lines = items
-        .filter((item) => Boolean(item.product) && Number(item.quantity) > 0)
-        .map((item) => ({
-            productId: String(item.product),
-            variantId: item.variant || undefined,
-            quantity: Number(item.quantity),
-            name: item.description,
-        }));
-    if (lines.length === 0) return;
-    if (!(await claimStockAction(orderId, 'deduct', tenantEmail))) return; // already deducted (O-09)
-    try {
-        await applyChannelStock(toStockDb(pb), lines, {
-            accountEmail: tenantEmail,
-            channel: 'pos',
-            referenceId: orderId,
-            notes: `B2B Sales Order ${orderNumber}`,
-            oversell: 'reject',
-        });
-    } catch (err) {
-        await releaseStockClaim(orderId, 'deduct');
-        throw err;
-    }
 }
 
 /**
@@ -411,18 +379,7 @@ export async function confirmSalesOrder(orderId: string): Promise<boolean> {
             return true;
         }
 
-        await pb.collection('sales_orders').update(orderId, {
-            status: 'confirmed',
-        });
-
-        try {
-            await deductStockForConfirmedOrder(orderId, order.order_number || orderId, tenantEmail);
-        } catch (stockErr) {
-            await pb.collection('sales_orders').update(orderId, {
-                status: 'draft',
-            }).catch(() => {});
-            throw stockErr;
-        }
+        await deductOrderStock(orderId, 'confirm');
 
         toast.success("Sales Order confirmed and stock reserved");
         return true;
@@ -438,36 +395,13 @@ export async function confirmSalesOrder(orderId: string): Promise<boolean> {
  */
 export async function convertEstimateToOrder(estimateId: string) {
     try {
-        const estimate = await pb.collection('sales_orders').getOne(estimateId);
-        const tenantEmail = accountScopeEmail();
-        if (tenantEmail && estimate.account_email && estimate.account_email !== tenantEmail) {
-            throw new Error('Order does not belong to this store.');
-        }
-
-        await pb.collection('sales_orders').update(estimateId, {
-            order_type: 'sales_order',
-            status: 'confirmed',
-            order_date: new Date().toISOString() // Reset date to confirmation date
-        });
-
-        try {
-            await deductStockForConfirmedOrder(estimateId, estimate.order_number || estimateId, tenantEmail);
-        } catch (stockErr) {
-            // Put the estimate back exactly as it was: a conversion that cannot
-            // reserve stock must not leave a confirmed order behind.
-            await pb.collection('sales_orders').update(estimateId, {
-                order_type: estimate.order_type || 'estimate',
-                status: estimate.status || 'draft',
-                order_date: estimate.order_date || new Date().toISOString(),
-            }).catch(() => {});
-            throw stockErr;
-        }
+        await deductOrderStock(estimateId, 'estimate');
 
         toast.success("Estimate converted to Sales Order");
         return true;
     } catch (error) {
         console.error('Error converting estimate:', error);
-        toast.error('Failed to convert estimate');
+        toast.error(error instanceof Error ? error.message : 'Failed to convert estimate');
         return false;
     }
 }
@@ -553,31 +487,7 @@ export async function convertEstimateToProforma(
  */
 export async function convertProformaToOrder(proformaId: string): Promise<boolean> {
     try {
-        const tenantEmail = accountScopeEmail();
-        const proforma = await pb.collection('sales_orders').getOne<SalesOrderRecord & { account_email?: string }>(proformaId);
-        if (tenantEmail && proforma.account_email && proforma.account_email !== tenantEmail) {
-            throw new Error('Order does not belong to this store.');
-        }
-        if (proforma.order_type !== 'proforma') {
-            throw new Error('Only proforma invoices can be converted to a Sales Order.');
-        }
-
-        await pb.collection('sales_orders').update(proformaId, {
-            order_type: 'sales_order',
-            status: 'confirmed',
-            order_date: new Date().toISOString(),
-        });
-
-        try {
-            await deductStockForConfirmedOrder(proformaId, proforma.order_number || proformaId, tenantEmail);
-        } catch (stockErr) {
-            await pb.collection('sales_orders').update(proformaId, {
-                order_type: 'proforma',
-                status: proforma.status || 'sent',
-                order_date: proforma.order_date || new Date().toISOString(),
-            }).catch(() => {});
-            throw stockErr;
-        }
+        await deductOrderStock(proformaId, 'proforma');
 
         toast.success('Proforma converted to Confirmed Sales Order');
         return true;
@@ -638,7 +548,7 @@ export async function generateInvoiceFromOrder(orderId: string, db: typeof pb = 
 
         // If the order is draft, deduct stock before raising invoice
         if (order.status === 'draft' && order.order_type === 'sales_order') {
-            await deductStockForConfirmedOrder(orderId, order.order_number || orderId, tenantEmailForRead);
+            await deductOrderStock(orderId, 'invoice', db);
         }
 
         // Idempotency: a retry after the order status update failed must reuse
@@ -1161,7 +1071,7 @@ export async function cancelSalesOrder(
     // Two concurrent cancels both read a non-cancelled status; the atomic claim
     // lets exactly one restore stock (O-09).
     const restoreTenant = order.account_email || tenant || '';
-    if (!(await claimStockAction(orderId, 'restore', restoreTenant))) {
+    if (!(await claimStockRestore(orderId, restoreTenant))) {
         // The claim holder may have finished cancelling since this invocation
         // read the order — re-read before deciding (the local `order.status`
         // was narrowed non-cancellable by the guards above).
@@ -1187,7 +1097,7 @@ export async function cancelSalesOrder(
             notes: options.reason ? `Cancelled: ${options.reason}` : undefined,
         });
     } catch (err) {
-        await releaseStockClaim(orderId, 'restore');
+        await releaseStockRestore(orderId);
         throw err;
     }
 
