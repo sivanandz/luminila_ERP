@@ -465,11 +465,12 @@ export function AiProvidersSettings() {
                                 type="password"
                                 autoComplete="off"
                                 value={form.apiKey}
-                                placeholder={editingId ? 'Leave blank to keep the stored key' : 'sk-… (optional for local servers)'}
+                                placeholder={editingId ? 'Enter a key for a new endpoint' : 'sk-… (optional for local servers)'}
                                 onChange={(event) => setForm((current) => ({ ...current, apiKey: event.target.value }))}
                             />
                             <p className="text-[11px] text-muted-foreground">
                                 Encrypted on the server (AES-256-GCM) and never returned to the browser.
+                                {editingId && ' The saved key and custom headers only carry over if the URL’s scheme, host, and port stay the same.'}
                             </p>
                         </div>
                         <div className="space-y-1.5">
