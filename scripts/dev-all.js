@@ -14,23 +14,32 @@ const fs = require('fs');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DEV_SECRET_FILE = path.join(ROOT_DIR, '.dev-wpp-secret');
 
-// Dev-only shared token: the sidecar refuses to start without one, and the dev
-// browser has no desktop shell to inject a per-launch value. Persist it, because
-// a per-launch value silently desyncs from an already-running sidecar (and from
-// the browser) after any single-process restart.
-function resolveDevSidecarSecret() {
-    const fromEnv = (process.env.WPPCONNECT_SECRET || '').trim();
-    if (fromEnv.length >= 16) return fromEnv;
+// Keep Next and the supervised sidecar in sync for this launcher run. Never
+// reuse a generated token from a previous run (older launchers sent it in a
+// probe to whatever answered on the sidecar port).
+const CONFIGURED_SIDECAR_SECRET = (process.env.WPPCONNECT_SECRET || '').trim();
+const DEV_SIDECAR_SECRET = CONFIGURED_SIDECAR_SECRET.length >= 16
+    ? CONFIGURED_SIDECAR_SECRET
+    : require('crypto').randomBytes(24).toString('hex');
+
+function saveDevSidecarSecret() {
+    if (CONFIGURED_SIDECAR_SECRET.length >= 16) return;
+    // The local security diagnostics read this file. Replace it only after
+    // our sidecar binds, using a new file so old permissions aren't inherited.
+    let dir;
     try {
-        const stored = fs.readFileSync(DEV_SECRET_FILE, 'utf8').trim();
-        if (stored.length >= 16) return stored;
-    } catch { /* first run */ }
-    const generated = require('crypto').randomBytes(24).toString('hex');
-    try { fs.writeFileSync(DEV_SECRET_FILE, generated, { mode: 0o600 }); } catch { /* read-only fs */ }
-    return generated;
+        dir = fs.mkdtempSync(path.join(ROOT_DIR, '.dev-wpp-secret-'));
+        const temp = path.join(dir, 'token');
+        fs.writeFileSync(temp, DEV_SIDECAR_SECRET, { mode: 0o600, flag: 'wx' });
+        fs.renameSync(temp, DEV_SECRET_FILE);
+    } catch { /* read-only fs: the running services don't need the file */ }
+    finally {
+        if (dir) {
+            try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+        }
+    }
 }
 
-const DEV_SIDECAR_SECRET = resolveDevSidecarSecret();
 const PB_DIR = path.join(ROOT_DIR, 'pocketbase');
 const PB_EXE = path.join(PB_DIR, process.platform === 'win32' ? 'pocketbase.exe' : 'pocketbase');
 const PB_DATA = path.join(PB_DIR, 'pb_data');
@@ -62,25 +71,26 @@ function isServerListening(url, timeoutMs = 1500) {
     });
 }
 
-// Returns the status of an authenticated sidecar probe, so a sidecar running
-// with a stale secret is reported instead of silently 401ing every call.
-function probeSidecarAuth(timeoutMs = 2000) {
-    return new Promise((resolve) => {
-        const req = http.get({
-            host: '127.0.0.1',
-            port: 21465,
-            path: '/api/status',
-            headers: { Authorization: `Bearer ${DEV_SIDECAR_SECRET}` },
-            timeout: timeoutMs
-        }, (res) => {
-            res.resume();
-            resolve(res.statusCode);
-        });
-        req.on('error', () => resolve(0));
-        req.on('timeout', () => {
-            req.destroy();
-            resolve(0);
-        });
+function waitForSidecarReady(proc, timeoutMs = 15000) {
+    return new Promise((resolve, reject) => {
+        const onMessage = (message) => {
+            if (message === 'wpp-listening') finish();
+        };
+        const onExit = () => finish(new Error('Sidecar exited before binding 127.0.0.1:21465. Check its logs and stop any process already using that port.'));
+        const timeout = setTimeout(() => finish(new Error('Timed out waiting for the sidecar to bind 127.0.0.1:21465.')), timeoutMs);
+
+        function finish(err) {
+            clearTimeout(timeout);
+            proc.off('message', onMessage);
+            proc.off('exit', onExit);
+            proc.off('error', finish);
+            if (err) reject(err);
+            else resolve();
+        }
+
+        proc.on('message', onMessage);
+        proc.once('exit', onExit);
+        proc.once('error', finish);
     });
 }
 
@@ -153,15 +163,15 @@ process.on('unhandledRejection', (err) => {
  * Restart `name` via `spawnFn` when it exits unexpectedly (backoff, capped).
  * Manual shutdowns are exempt: cleanup() sets `shuttingDown` first.
  */
-function supervise(name, spawnFn) {
-    const attempt = () => {
+function supervise(name, spawnFn, initialProc) {
+    const attempt = (proc) => {
         if (shuttingDown) return;
         const count = restartCounts.get(name) || 0;
         if (count >= MAX_RESTARTS) {
             console.error(`${RED}[SUPERVISOR]${RESET} ${name} exceeded its restart budget (${MAX_RESTARTS}); leaving it down.`);
             return;
         }
-        const proc = spawnFn();
+        proc ??= spawnFn();
         proc.on('exit', (code, signal) => {
             if (shuttingDown) return;
             restartCounts.set(name, count + 1);
@@ -171,7 +181,7 @@ function supervise(name, spawnFn) {
         });
         return proc;
     };
-    return attempt();
+    return attempt(initialProc);
 }
 
 
@@ -270,7 +280,7 @@ async function cleanup() {
     for (const proc of children) {
         killProc(proc);
     }
-    setTimeout(() => process.exit(0), 1000);
+    setTimeout(() => process.exit(process.exitCode ?? 0), 1000);
 }
 
 process.on('SIGINT', cleanup);
@@ -428,32 +438,29 @@ async function main() {
         fs.writeFileSync(envPath, envContent, 'utf8');
     } catch { /* ignore */ }
 
-    // 2. WhatsApp Sidecar — supervised: its http2 connection to WhatsApp can
-    // reset unhandled (ECONNRESET on ClientHttp2Stream) and kill the process;
-    // session auto-restore makes a restart clean, so bring it back.
-    const wppRunning = await isServerListening('http://127.0.0.1:21465/health');
-    if (wppRunning) {
-        console.log(`${MAGENTA}[WPP]${RESET} WhatsApp Sidecar is already running on http://127.0.0.1:21465`);
-        // An already-running sidecar cannot be re-keyed, so a stale instance
-        // leaves the app 401ing every call while the badge reads "Offline".
-        const authStatus = await probeSidecarAuth();
-        if (authStatus === 401) {
-            console.log(`${RED}[WPP]${RESET} It rejects this dev token (started with a different secret).`);
-            console.log(`${RED}[WPP]${RESET} Stop that sidecar and re-run \`npm run dev\`, or every WhatsApp call will 401.`);
-        }
-    } else {
-        console.log(`${MAGENTA}[WPP]${RESET} Starting WhatsApp Sidecar server...`);
-        supervise('[WPP]', () => {
-            const wppProc = spawn('node', ['server.js'], {
-                cwd: WPP_DIR,
-                stdio: ['ignore', 'pipe', 'pipe'],
-                env: { ...process.env, WPPCONNECT_PORT: '21465', WPPCONNECT_SECRET: DEV_SIDECAR_SECRET }
-            });
-            children.push(wppProc);
-            pipeOutput(wppProc, '[WPP]', MAGENTA);
-            return wppProc;
+    // 2. WhatsApp Sidecar — only our child can confirm it bound the port.
+    // Never send a bearer probe to an existing listener or pass the token to
+    // Next while startup is unconfirmed.
+    console.log(`${MAGENTA}[WPP]${RESET} Starting WhatsApp Sidecar server...`);
+    const spawnSidecar = () => {
+        const proc = spawn(process.execPath, ['server.js'], {
+            cwd: WPP_DIR,
+            stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+            env: {
+                ...process.env,
+                WPPCONNECT_PORT: '21465',
+                WPPCONNECT_SECRET: DEV_SIDECAR_SECRET,
+                WPP_DEV_LAUNCHER_IPC: '1'
+            }
         });
-    }
+        children.push(proc);
+        pipeOutput(proc, '[WPP]', MAGENTA);
+        return proc;
+    };
+    const wppProc = spawnSidecar();
+    await waitForSidecarReady(wppProc);
+    supervise('[WPP]', spawnSidecar, wppProc);
+    saveDevSidecarSecret();
 
     // 3. Next.js Frontend — supervised with the same policy as the sidecar.
     console.log(`${CYAN}[NEXT]${RESET} Starting Next.js frontend on http://localhost:3000...`);
@@ -468,9 +475,8 @@ async function main() {
             ? spawn(process.execPath, nextArgs, {
                 cwd: ROOT_DIR,
                 stdio: ['ignore', 'pipe', 'pipe'],
-                // Server-side only: layout.tsx hands this to the browser at
-                // request time. A NEXT_PUBLIC_* value would be inlined into the
-                // client bundle and expose the sidecar token (WA-9).
+                // The authenticated development token endpoint serves this value.
+                // A NEXT_PUBLIC_* variable would expose it in the client bundle.
                 env: { ...process.env, WPPCONNECT_SECRET: DEV_SIDECAR_SECRET }
             })
             : spawn(isWin ? 'npx.cmd' : 'npx', ['next', 'dev', '--webpack'], {
@@ -526,5 +532,6 @@ async function main() {
 
 main().catch(err => {
     console.error(`${RED}Startup failed:${RESET}`, err);
+    process.exitCode = 1;
     cleanup();
 });
