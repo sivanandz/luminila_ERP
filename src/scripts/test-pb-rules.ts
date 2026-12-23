@@ -298,10 +298,35 @@ async function main(): Promise<void> {
         assert.equal(ok(rekeyed), false, `a Viewer re-keyed its row to gateway_secrets (${rekeyed.status})`);
     });
 
-    await test('a tenant session can record a consent event', async () => {
-        const reply = await create('consent_events', await minimalRecord('consent_events', A), tokens.staff);
-        if (ok(reply)) await remove('consent_events', pbId(reply.data.id));
-        assert.equal(reply.status, 200, JSON.stringify(reply.data).slice(0, 160));
+    await test('consent events require customer write authority in the stamped tenant', async () => {
+        const own = pbId((await create('customers', await minimalRecord('customers', A))).data.id);
+        const foreign = pbId((await create('customers', await minimalRecord('customers', B))).data.id);
+        const event = {
+            account_email: A,
+            phone: '2025550140',
+            channel: 'pos',
+            purpose: 'marketing',
+            granted: false,
+            occurred_at: new Date().toISOString(),
+        };
+        async function checkWrite(label: string, token: string, body: Record<string, unknown>, allowed: boolean) {
+            const reply = await create('consent_events', body, token);
+            if (ok(reply)) await remove('consent_events', pbId(reply.data.id));
+            assert.equal(ok(reply), allowed, `${label}: ${reply.status} ${JSON.stringify(reply.data).slice(0, 160)}`);
+        }
+        try {
+            for (const persona of ['owner', 'admin', 'manager', 'staff', 'viewer', 'norole', 'custom', 'adminB']) {
+                const allowed = ['owner', 'admin', 'manager', 'staff'].includes(persona);
+                await checkWrite(`${persona} linked consent`, tokens[persona], { ...event, customer: own }, allowed);
+                await checkWrite(`${persona} phone-only consent`, tokens[persona], event, allowed);
+            }
+            await checkWrite('foreign customer', tokens.staff, { ...event, customer: foreign }, false);
+            await checkWrite('missing tenant stamp', tokens.staff, { ...event, account_email: undefined }, false);
+            await checkWrite('server capture', superuser, { ...event, customer: own }, true);
+        } finally {
+            await remove('customers', own);
+            await remove('customers', foreign);
+        }
     });
 
     await test('schema: autodate sort, broadcast sending status, ₹0 sale, large image_data', async () => {
