@@ -22,6 +22,22 @@ export interface PocketBaseUrlContext {
 
 export const LOCAL_POCKETBASE_URL = "http://127.0.0.1:8090";
 
+/** Transport policy for browser sign-in. Private LAN addresses still need TLS. */
+export function allowsLoginTransport(rawUrl: string, surface: "page" | "pocketbase"): boolean {
+    let url: URL;
+    try {
+        url = new URL(rawUrl);
+    } catch {
+        return false;
+    }
+    if (url.protocol === "https:") return true;
+    if (surface === "page" && url.hostname === "tauri.localhost" &&
+        (url.protocol === "http:" || url.protocol === "tauri:")) return true;
+    if (surface === "page" && url.protocol === "tauri:" && url.hostname === "localhost") return true;
+    return url.protocol === "http:" &&
+        (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
+}
+
 function normalizeUrl(value: string | null | undefined): string {
     return (value || "").trim().replace(/\/+$/, "");
 }

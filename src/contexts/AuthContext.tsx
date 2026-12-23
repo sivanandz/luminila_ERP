@@ -3,6 +3,7 @@
 import { createContext, useContext, useEffect, useState, useCallback, ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { pb, autoDiscoverPocketBase, resolveTenantPocketBase, resetPocketBaseClientState, sanitizeFilter, accountScopeEmail } from "@/lib/pocketbase";
+import { allowsLoginTransport } from "@/lib/pocketbase-url";
 import { isSystemAdminRole } from "@/lib/rbac";
 import type { AuthModel, RecordAuthResponse } from "pocketbase";
 import { ClientResponseError } from "pocketbase";
@@ -125,6 +126,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }, [checkUserIsAdmin, updateAuthState]);
 
     const login = async (email: string, password: string) => {
+        if (!allowsLoginTransport(window.location.href, "page")) {
+            throw new Error("Open the HTTPS app URL to sign in.");
+        }
+
+        const requireSecurePocketBase = () => {
+            if (!allowsLoginTransport(pb.buildURL(""), "pocketbase")) {
+                throw new Error("Use an HTTPS PocketBase URL to sign in.");
+            }
+        };
+
         setIsLoading(true);
         try {
             let authData: RecordAuthResponse | null = null;
@@ -133,15 +144,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             await resolveTenantPocketBase(email);
             await autoDiscoverPocketBase();
 
+            requireSecurePocketBase();
             try {
-                authData = await pb.collection("users").authWithPassword(email, password);
+                authData = await pb.collection("users").authWithPassword(email, password, { redirect: "error" });
             } catch (userErr) {
                 // If connection failed without status code, try discovering port again
                 if (!(userErr instanceof ClientResponseError) || !userErr.status) {
                     await resolveTenantPocketBase(email);
                     await autoDiscoverPocketBase();
+                    requireSecurePocketBase();
                     try {
-                        authData = await pb.collection("users").authWithPassword(email, password);
+                        authData = await pb.collection("users").authWithPassword(email, password, { redirect: "error" });
                     } catch {
                         throw userErr;
                     }

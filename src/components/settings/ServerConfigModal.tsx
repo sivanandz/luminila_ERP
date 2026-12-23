@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { getPocketBaseUrl, setPocketBaseUrl, checkServerStatus, ServerHealthResult } from "@/lib/pocketbase";
+import { allowsLoginTransport, LOCAL_POCKETBASE_URL } from "@/lib/pocketbase-url";
 import { getWhatsAppUrl, setWhatsAppUrl, checkWhatsAppStatus } from "@/lib/whatsapp";
 import { usePermissions } from "@/hooks/usePermissions";
 import { Wifi, CheckCircle2, XCircle, Loader2, Globe, Laptop, ShieldCheck, MessageSquare } from "lucide-react";
@@ -61,8 +62,8 @@ export function ServerConfigModal({ isOpen, onClose }: ServerConfigModalProps) {
 
     const testConnection = async (urlToTest: string) => {
         if (!urlToTest.trim()) return;
-        if (!isHttpUrl(urlToTest)) {
-            setStatus({ ok: false, url: urlToTest, isTunnel: false, error: "URL must start with http:// or https://" });
+        if (!allowsLoginTransport(urlToTest, "pocketbase")) {
+            setStatus({ ok: false, url: urlToTest, isTunnel: false, error: "Use HTTPS for remote PocketBase servers." });
             return;
         }
         setIsTesting(true);
@@ -97,8 +98,8 @@ export function ServerConfigModal({ isOpen, onClose }: ServerConfigModalProps) {
             return;
         }
         if (!serverUrl.trim()) return;
-        if (!isHttpUrl(serverUrl)) {
-            setFormError("PocketBase URL must start with http:// or https://");
+        if (!allowsLoginTransport(serverUrl, "pocketbase")) {
+            setFormError("Use HTTPS for remote PocketBase servers.");
             return;
         }
         if (waUrl.trim() && !isHttpUrl(waUrl)) {
@@ -175,36 +176,15 @@ export function ServerConfigModal({ isOpen, onClose }: ServerConfigModalProps) {
                             Quick Connection Presets
                         </label>
                         <div className="grid grid-cols-2 gap-2">
-                            {(() => {
-                                const isEmu = typeof window !== "undefined" && window.location.hostname === "10.0.2.2";
-                                const presetUrl = isEmu ? "http://10.0.2.2:8090" : "http://127.0.0.1:8090";
-                                const presetWa = isEmu ? "http://10.0.2.2:21465" : "http://127.0.0.1:21465";
-                                const presetLabel = isEmu ? "Emulator Host (PC)" : "Local Desktop";
-                                const presetSub = isEmu ? "10.0.2.2:8090" : "127.0.0.1:8090";
-                                return (
-                                    <button
-                                        type="button"
-                                        onClick={() => setPreset(presetUrl, presetWa)}
-                                        className="flex items-center gap-2 p-2.5 rounded-lg border border-border bg-muted/40 hover:bg-muted text-left transition-colors"
-                                    >
-                                        <Laptop size={16} className="text-primary shrink-0" />
-                                        <div className="min-w-0">
-                                            <p className="text-xs font-bold truncate">{presetLabel}</p>
-                                            <p className="text-[10px] text-muted-foreground truncate">{presetSub}</p>
-                                        </div>
-                                    </button>
-                                );
-                            })()}
-
                             <button
                                 type="button"
-                                onClick={() => setPreset("http://192.168.1.100:8090", "http://192.168.1.100:21465")}
+                                onClick={() => setPreset(LOCAL_POCKETBASE_URL, "http://127.0.0.1:21465")}
                                 className="flex items-center gap-2 p-2.5 rounded-lg border border-border bg-muted/40 hover:bg-muted text-left transition-colors"
                             >
-                                <Wifi size={16} className="text-primary shrink-0" />
+                                <Laptop size={16} className="text-primary shrink-0" />
                                 <div className="min-w-0">
-                                    <p className="text-xs font-bold truncate">Showroom Wi-Fi</p>
-                                    <p className="text-[10px] text-muted-foreground truncate">LAN IP:8090</p>
+                                    <p className="text-xs font-bold truncate">Local Desktop</p>
+                                    <p className="text-[10px] text-muted-foreground truncate">127.0.0.1:8090</p>
                                 </div>
                             </button>
                         </div>
@@ -232,7 +212,7 @@ export function ServerConfigModal({ isOpen, onClose }: ServerConfigModalProps) {
                                     setIsSaved(false);
                                     setFormError(null);
                                 }}
-                                placeholder="https://xyz.trycloudflare.com or http://192.168.1.x:8090"
+                                placeholder="https://your-pocketbase.example.com"
                                 className="text-xs font-mono"
                             />
                             <Button

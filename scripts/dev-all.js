@@ -408,7 +408,7 @@ async function main() {
                             PB_EXE,
                             [
                                 'serve',
-                                `--http=0.0.0.0:${tenant.port}`,
+                                `--http=127.0.0.1:${tenant.port}`,
                                 `--dir=${tenant.dataDir}`,
                                 `--migrationsDir=${path.join(PB_DIR, 'pb_migrations')}`,
                                 `--hooksDir=${path.join(PB_DIR, 'pb_hooks')}`,
@@ -479,7 +479,7 @@ async function main() {
         // Same exFAT readlink preload as the build script: without it webpack's
         // persistent cache fails every snapshot ("Unable to snapshot resolve
         // dependencies") on exFAT checkouts and dev rebuilds never cache.
-        const nextArgs = ['--require', path.join(ROOT_DIR, 'scripts', 'fix-exfat-readlink.cjs'), nextBin, 'dev', '--webpack'];
+        const nextArgs = ['--require', path.join(ROOT_DIR, 'scripts', 'fix-exfat-readlink.cjs'), nextBin, 'dev', '--webpack', '--hostname', '127.0.0.1'];
         const nextProc = fs.existsSync(nextBin)
             ? spawn(process.execPath, nextArgs, {
                 cwd: ROOT_DIR,
@@ -489,7 +489,7 @@ async function main() {
                 // client bundle and expose the sidecar token (WA-9).
                 env: { ...process.env, WPPCONNECT_SECRET: DEV_SIDECAR_SECRET, WPP_CATALOG_GRANT_KEY: DEV_CATALOG_GRANT_KEY }
             })
-            : spawn(isWin ? 'npx.cmd' : 'npx', ['next', 'dev', '--webpack'], {
+            : spawn(isWin ? 'npx.cmd' : 'npx', ['next', 'dev', '--webpack', '--hostname', '127.0.0.1'], {
                 cwd: ROOT_DIR,
                 stdio: ['ignore', 'pipe', 'pipe'],
                 shell: isWin,

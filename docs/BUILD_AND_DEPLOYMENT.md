@@ -68,8 +68,7 @@ cp env.example.txt .env.local
 # ==============================================================================
 # Base URL for the PocketBase REST and Realtime SSE API.
 # - Desktop / Local browser: http://127.0.0.1:8090
-# - Mobile device on same Wi-Fi: http://192.168.1.xxx:8090
-# - Remote device over tunnel: https://xxxx.trycloudflare.com
+# - Remote devices, including showroom Wi-Fi: a configured HTTPS PocketBase URL
 NEXT_PUBLIC_POCKETBASE_URL=http://127.0.0.1:8090
 
 # ==============================================================================
@@ -88,8 +87,7 @@ WOOCOMMERCE_CONSUMER_SECRET=cs_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 # ==============================================================================
 # TAURI DEVELOPMENT (For mobile / network dev)
 # ==============================================================================
-# Set this to your machine's LAN IP when running Tauri on Android or external browser
-# TAURI_DEV_HOST=192.168.1.100
+# For sign-in tests from another device, use the HTTPS app and PocketBase URLs.
 ```
 
 ### 2.3 Runtime Dynamic URL Override
@@ -114,7 +112,7 @@ npm run dev:all
 ```
 
 **What it launches:**
-1. **PocketBase Server**: `http://127.0.0.1:8090` (Admin: `http://127.0.0.1:8090/_/`, bound to `0.0.0.0:8090` for LAN/emulator access)
+1. **PocketBase Server**: `http://127.0.0.1:8090` (Admin: `http://127.0.0.1:8090/_/`, bound to loopback)
 2. **WhatsApp WPPConnect Sidecar**: `http://127.0.0.1:21465`
 3. **Next.js Web Frontend**: `http://localhost:3000`
 
@@ -125,9 +123,9 @@ npm run dev:all
 If debugging a specific subsystem, run each process in an independent terminal:
 
 ```bash
-# Terminal 1: PocketBase Server (bound to all interfaces 0.0.0.0)
+# Terminal 1: PocketBase Server (bound to loopback)
 npm run dev:pb
-# Equivalent to: pocketbase\pocketbase.exe serve --http=0.0.0.0:8090 --dir=pocketbase\pb_data
+# Equivalent to: pocketbase\pocketbase.exe serve --http=127.0.0.1:8090 --dir=pocketbase\pb_data
 
 # Terminal 2: WhatsApp Sidecar
 npm run dev:sidecar
@@ -162,7 +160,7 @@ npx tauri android init
 npx tauri android dev
 ```
 
-*Tip: If testing on a physical phone, ensure `TAURI_DEV_HOST` in `.env.local` is set to your PC's LAN IP (e.g. `192.168.1.100`), or configure `PB_CUSTOM_URL` via Cloudflare tunnel.*
+*Tip: For sign-in tests on a phone or emulator, use HTTPS endpoints for both the app and PocketBase.*
 
 ---
 
@@ -271,7 +269,7 @@ There are two primary distribution mechanisms for running Luminila on Android ta
 
 #### Option A: Progressive Web App (PWA) Standalone Installation (Recommended for Showroom)
 Luminila includes a full web application manifest (`public/manifest.json`) and mobile fullscreen meta tags:
-1. On the Android device (or emulator), open Chrome and navigate to the showroom server URL (e.g. `http://<LAN-IP>:3000` or `https://<tunnel>.trycloudflare.com`).
+1. On the Android device (or emulator), open Chrome and navigate to the configured HTTPS app URL.
 2. Tap the Chrome three-dot menu and select **"Add to Home screen"** or **"Install app"**.
 3. A standalone "Luminila" app icon will be placed on the device launcher.
 4. When opened, it runs in full-screen standalone windowing (no browser URL bar or navigation controls), with full access to device camera barcode scanning, Bluetooth/Wi-Fi printing, and local IndexedDB offline storage.
@@ -316,16 +314,11 @@ adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-u
 
 Because PocketBase is an embedded SQLite service running on the store desktop PC or a server, mobile Android devices need to connect over the network.
 
-### 6.1 Option 1: Local Wi-Fi (Same Subnet)
-1. Find host PC's local IP:
-   ```powershell
-   Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias "Wi-Fi*" | Select-Object IPAddress
-   ```
-2. Start PocketBase bound to all interfaces:
-   ```powershell
-   ./pocketbase/pocketbase.exe serve --http="0.0.0.0:8090" --dir="pocketbase/pb_data"
-   ```
-3. In the mobile app, set the server URL to `http://192.168.1.xxx:8090`.
+### 6.1 Private HTTPS (including showroom Wi-Fi)
+
+Use the [private HTTPS deployment](../deploy/tailscale.md) or a trusted HTTPS reverse proxy for both the app and PocketBase. Keep both origin listeners bound to loopback and restrict remote access to authorized devices. Set `NEXT_PUBLIC_POCKETBASE_URL` to the browser-facing HTTPS PocketBase URL before building the app. Open the HTTPS app URL directly on remote devices, including phones and emulators.
+
+When replacing direct Wi-Fi access, stop any existing LAN-facing HTTP app or PocketBase listeners and update bookmarks to the new HTTPS app URL. The browser sign-in check cannot protect a page delivered over plain HTTP.
 
 ### 6.2 Option 2: Cloudflare Zero-Trust Tunnel (Anywhere / 4G / 5G)
 Using a free Cloudflare Tunnel enables end-to-end HTTPS access without port forwarding or static public IPs:

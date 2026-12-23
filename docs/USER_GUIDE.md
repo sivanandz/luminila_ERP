@@ -52,7 +52,7 @@ cd wppconnect-sidecar && npm install && cd ..
 # 3. Copy environment configuration
 cp env.example.txt .env.local
 
-# 4. Start all services concurrently (PocketBase 0.0.0.0:8090, WhatsApp Sidecar :21465, Next.js :3000)
+# 4. Start all services concurrently (PocketBase 127.0.0.1:8090, WhatsApp Sidecar :21465, Next.js :3000)
 npm run dev
 # or:
 npm run dev:all
@@ -62,18 +62,15 @@ npm run dev:all
 - **WhatsApp Sidecar**: `http://127.0.0.1:21465`
 
 #### Option 3: Mobile App (Android Phone or Tablet)
-1. Install the Luminila Android APK on your phone or tablet.
-2. Ensure your phone is connected to the same Wi-Fi network as the store PC, or start the Cloudflare tunnel on the store PC:
-   ```bash
-   npm run tunnel
-   ```
-3. Open the Luminila mobile app, tap **Menu → Server Settings**, enter the store server URL (e.g., `http://192.168.1.100:8090` or `https://xxxx.trycloudflare.com`), and tap **Connect**.
+1. Configure [private HTTPS access](../deploy/tailscale.md) for the app and PocketBase.
+2. On your phone or tablet, open the HTTPS app URL to sign in.
+
 
 ---
 
 ## 🗄️ Database Setup (PocketBase)
 
-Luminila uses an embedded, high-performance SQLite database engine (**PocketBase v0.25.0**) running in Write-Ahead Logging (`WAL`) mode, bound to `0.0.0.0:8090`. Everything is stored locally on your machine in `pocketbase/pb_data/data.db`.
+Luminila uses an embedded, high-performance SQLite database engine (**PocketBase v0.25.0**) running in Write-Ahead Logging (`WAL`) mode, bound to `127.0.0.1:8090`. Everything is stored locally on your machine in `pocketbase/pb_data/data.db`.
 
 ### Administrative & Staff Credentials
 
@@ -186,7 +183,7 @@ A: Luminila supports Windows 10/11, macOS, Linux desktop, and Android (phones an
 A: No! Luminila runs on a 100% local database (**PocketBase**). The desktop and showroom counter continue working even if your internet connection goes down. An internet connection is only needed for WhatsApp notifications, Shopify sync, or remote Cloudflare tunnels.
 
 **Q: Can multiple cashiers or showroom sales staff use Luminila simultaneously?**  
-A: Yes. PocketBase operates in SQLite `WAL` mode for concurrent read/write operations. Multiple showroom tablets or terminals can connect over your local showroom Wi-Fi network (`http://192.168.1.xxx:8090`) or via a secure Cloudflare tunnel.
+A: Yes. PocketBase operates in SQLite `WAL` mode for concurrent read/write operations. Multiple showroom tablets or terminals can connect through your HTTPS deployment, including over showroom Wi-Fi.
 
 **Q: How do I back up my showroom data?**  
 A: Go to PocketBase Admin (`http://127.0.0.1:8090/_/`) under **Settings → Backups** and click **Create Backup**. Alternatively, simply copy the `pocketbase/pb_data` folder to a secure flash drive or cloud storage drive.
@@ -199,7 +196,7 @@ A: Go to PocketBase Admin (`http://127.0.0.1:8090/_/`) under **Settings → Back
 **Issue**: "Cannot connect to database" or network error.
 - **Check PocketBase Server**: Verify PocketBase is running on port 8090 (`npm run dev:pb` or `npm run dev:all`).
 - **Check Port Availability**: Ensure port 8090 is not blocked by another service.
-- **Mobile Devices**: If using an Android device, ensure the server URL in **Menu → Server Settings** points to your PC's LAN IP (`http://192.168.1.xxx:8090`) or active Cloudflare tunnel URL (`https://xxxx.trycloudflare.com`), not `localhost`.
+- **Mobile Devices**: Open the HTTPS app URL and confirm the deployment uses an HTTPS PocketBase URL.
 
 ### 2. Camera Barcode Scanner Issues
 **Issue**: Camera not activating for barcode scanning.

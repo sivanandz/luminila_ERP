@@ -13,7 +13,7 @@ graph TD
     User([Developer / Store Operator]) --> Launch["npm run dev / npm run dev:all<br/>(scripts/dev-all.js)"]
 
     subgraph Orchestration ["scripts/dev-all.js Launcher"]
-        P1["1. PocketBase Server<br/>(pocketbase.exe serve)<br/>Port: 8090 (0.0.0.0)"]
+        P1["1. PocketBase Server<br/>(pocketbase.exe serve)<br/>Port: 8090 (127.0.0.1)"]
         P2["2. WPPConnect Sidecar<br/>(node server.js)<br/>Port: 21465"]
         P3["3. Next.js App Server<br/>(next dev)<br/>Port: 3000"]
     end
@@ -28,8 +28,10 @@ graph TD
 
 ### Starting the Application
 
+For sign-in from another device, use the [private HTTPS deployment](../deploy/tailscale.md).
+
 #### Option A: Unified Launcher (Recommended)
-Run the Node.js unified launcher which boots PocketBase (bound to `0.0.0.0:8090`), the WhatsApp sidecar (`:21465`), and Next.js (`:3000`) concurrently with health checks:
+Run the Node.js unified launcher which boots PocketBase (bound to `127.0.0.1:8090`), the WhatsApp sidecar (`:21465`), and Next.js (`127.0.0.1:3000`) concurrently with health checks:
 
 ```bash
 npm run dev
@@ -44,7 +46,7 @@ If running services in dedicated terminal windows:
 1. **Terminal 1 — PocketBase:**
    ```powershell
    npm run dev:pb
-   # Equivalent to: ./pocketbase/pocketbase.exe serve --http="0.0.0.0:8090" --dir="pocketbase/pb_data"
+   # Equivalent to: ./pocketbase/pocketbase.exe serve --http="127.0.0.1:8090" --dir="pocketbase/pb_data"
    ```
    *PocketBase Admin UI:* `http://127.0.0.1:8090/_/`
 
@@ -57,7 +59,7 @@ If running services in dedicated terminal windows:
 3. **Terminal 3 — Next.js Application Alone:**
    ```powershell
    npm run dev:frontend
-   # Equivalent to: next dev
+   # Next.js listens on loopback.
    ```
    *Application URL:* `http://localhost:3000`
 

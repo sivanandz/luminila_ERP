@@ -48,16 +48,16 @@ npm run dev:all
 ```
 
 ### Option B: Standalone Service
-To run PocketBase in a dedicated terminal (bound to `0.0.0.0:8090` by default):
+To run PocketBase in a dedicated terminal (bound to `127.0.0.1:8090` by default):
 ```bash
 npm run dev:pb
 ```
 *Direct CLI equivalent:*
 ```powershell
-./pocketbase/pocketbase.exe serve --http="0.0.0.0:8090" --dir="pocketbase/pb_data"
+./pocketbase/pocketbase.exe serve --http="127.0.0.1:8090" --dir="pocketbase/pb_data"
 ```
 
-*Note: Binding to `0.0.0.0:8090` allows local loopback (`127.0.0.1`), showroom tablets on the local Wi-Fi, and Android emulators (`10.0.2.2`) to connect without additional network proxying.*
+*Keep PocketBase on loopback. Remote devices connect through the HTTPS endpoints described below.*
 
 ---
 
@@ -122,13 +122,9 @@ npx tsx src/scripts/create-admin-user.ts
 
 Because PocketBase is a local database running on the store's primary desktop or server PC, mobile devices connect over the network:
 
-### 6.1 Showroom Local Wi-Fi (Same Subnet)
-1. Find the host PC's local IP address (e.g. `192.168.1.100`).
-2. Start PocketBase with `0.0.0.0`:
-   ```powershell
-   ./pocketbase/pocketbase.exe serve --http="0.0.0.0:8090" --dir="pocketbase/pb_data"
-   ```
-3. In the mobile Android app, open **Menu → Server Settings**, enter `http://192.168.1.100:8090`, and tap **Connect**.
+### 6.1 Private HTTPS (including showroom Wi-Fi)
+
+Follow the [private HTTPS deployment](../deploy/tailscale.md) to expose the app and PocketBase over HTTPS while their origin listeners stay on loopback.
 
 ### 6.2 Cloudflare Zero-Trust Tunnel (Cellular / Remote Access)
 To connect securely from outside the showroom without port forwarding or static public IPs:

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -45,9 +45,15 @@ function safeNextPath(nextParam: string | null): string {
 import { useAuth } from "@/contexts/AuthContext";
 import { isSingleAccountMode, SINGLE_ACCOUNT_EMAIL } from "@/lib/deployment-mode";
 import Link from "next/link";
+import { allowsLoginTransport } from "@/lib/pocketbase-url";
+
+const subscribeToTransport = () => () => {};
+const readLoginTransport = () => allowsLoginTransport(window.location.href, "page");
+const readServerLoginTransport = () => null;
 
 export default function LoginPage() {
     const router = useRouter();
+    const canSignIn = useSyncExternalStore(subscribeToTransport, readLoginTransport, readServerLoginTransport);
     const { login, isValid, isLoading } = useAuth();
     const [loading, setLoading] = useState(false);
     const [showPassword, setShowPassword] = useState(false);
@@ -59,13 +65,13 @@ export default function LoginPage() {
 
     // Auto-forward if user already has an active authenticated session
     useEffect(() => {
-        if (!isLoading && isValid) {
+        if (canSignIn && !isLoading && isValid) {
             const nextParam = typeof window !== "undefined"
                 ? new URLSearchParams(window.location.search).get("next")
                 : null;
             router.replace(safeNextPath(nextParam));
         }
-    }, [isValid, isLoading, router]);
+    }, [canSignIn, isValid, isLoading, router]);
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -96,6 +102,11 @@ export default function LoginPage() {
             setLoading(false);
         }
     };
+
+    if (canSignIn === null) return null;
+    if (!canSignIn) {
+        return <main className="p-8">Open the HTTPS app URL to sign in.</main>;
+    }
 
     return (
         <div className="min-h-screen flex items-center justify-center bg-background p-4 relative">
