@@ -6,7 +6,8 @@
  * It provides REST API for WhatsApp Web automation.
  */
 
-import { getTenantStorageKey, accountScopeEmail } from "./pocketbase";
+import SHA256 from "crypto-js/sha256";
+import { pb, getTenantStorageKey, accountScopeEmail } from "./pocketbase";
 import { isSingleAccountMode } from "./deployment-mode";
 
 const DEFAULT_WPPCONNECT_URL = process.env.NEXT_PUBLIC_WPPCONNECT_URL || "http://127.0.0.1:21465";
@@ -1169,6 +1170,35 @@ export interface WPPCollection {
     [key: string]: unknown;
 }
 
+/**
+ * Use the operator session only with the ERP. The sidecar receives a short
+ * lived grant for one product capability and one WhatsApp session.
+ */
+export async function mutateWhatsAppCatalog(
+    session: string,
+    action: "create" | "update" | "delete",
+    path: string,
+    init: RequestInit
+): Promise<Response> {
+    const token = pb.authStore.token;
+    if (!token) {
+        return Response.json({ success: false, error: "Sign in to change the WhatsApp catalog" }, { status: 401 });
+    }
+    const authorization = await _nativeFetch("/api/whatsapp/catalog-authorization", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ session, action, accountEmail: accountScopeEmail() }),
+        redirect: "error",
+    });
+    if (!authorization.ok) return authorization;
+    const { grant } = await authorization.json();
+    const headers = new Headers(init.headers);
+    headers.set("X-WPP-Catalog-Grant", grant);
+    return fetch(`${WPPCONNECT_URL}/api/${encodeURIComponent(session)}/catalog${path}`, {
+        ...init, headers, redirect: "error",
+    });
+}
+
 /** List catalog collections (each carries its product ids). */
 export async function getCatalogCollections(
     sessionId: string
@@ -1190,7 +1220,7 @@ export async function createCatalogCollection(
     productIds: string[]
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/catalog/collections`, {
+        const response = await mutateWhatsAppCatalog(sessionId, "update", `/collections`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ name, productIds })
@@ -1210,8 +1240,8 @@ export async function editCatalogCollection(
     options: { name?: string; productsToAdd?: string[]; productsToRemove?: string[] }
 ): Promise<boolean> {
     try {
-        const response = await fetch(
-            `${WPPCONNECT_URL}/api/${sessionId}/catalog/collections/${encodeURIComponent(collectionId)}`,
+        const response = await mutateWhatsAppCatalog(
+            sessionId, "update", `/collections/${encodeURIComponent(collectionId)}`,
             {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
@@ -1232,8 +1262,8 @@ export async function deleteCatalogCollection(
     collectionId: string
 ): Promise<boolean> {
     try {
-        const response = await fetch(
-            `${WPPCONNECT_URL}/api/${sessionId}/catalog/collections/${encodeURIComponent(collectionId)}`,
+        const response = await mutateWhatsAppCatalog(
+            sessionId, "update", `/collections/${encodeURIComponent(collectionId)}`,
             { method: "DELETE" }
         );
         if (!response.ok) return false;
@@ -1250,7 +1280,7 @@ export async function setCatalogCartEnabled(
     enabled: boolean
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/catalog/cart-enabled`, {
+        const response = await mutateWhatsAppCatalog(sessionId, "update", `/cart-enabled`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ enabled })
@@ -1271,8 +1301,8 @@ export async function addCatalogProductImage(
 ): Promise<boolean> {
     try {
         const isUrl = base64OrUrl.startsWith("http://") || base64OrUrl.startsWith("https://") || base64OrUrl.startsWith("/");
-        const response = await fetch(
-            `${WPPCONNECT_URL}/api/${sessionId}/catalog/products/${encodeURIComponent(productId)}/image`,
+        const response = await mutateWhatsAppCatalog(
+            sessionId, "update", `/products/${encodeURIComponent(productId)}/image`,
             {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -1294,8 +1324,8 @@ export async function removeCatalogProductImage(
     imageIndex: string
 ): Promise<boolean> {
     try {
-        const response = await fetch(
-            `${WPPCONNECT_URL}/api/${sessionId}/catalog/products/${encodeURIComponent(productId)}/image/${encodeURIComponent(imageIndex)}`,
+        const response = await mutateWhatsAppCatalog(
+            sessionId, "update", `/products/${encodeURIComponent(productId)}/image/${encodeURIComponent(imageIndex)}`,
             { method: "DELETE" }
         );
         if (!response.ok) return false;
@@ -1579,7 +1609,7 @@ export async function createCatalogProduct(
             ...product,
             image: product.image || product.imageBase64 || product.imageUrl || "",
         };
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/catalog/products`, {
+        const response = await mutateWhatsAppCatalog(sessionId, "create", `/products`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
@@ -1619,7 +1649,7 @@ export async function editCatalogProduct(
     }
 ): Promise<{ success: boolean; result?: unknown; error?: string }> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/catalog/products/${encodeURIComponent(productId)}`, {
+        const response = await mutateWhatsAppCatalog(sessionId, "update", `/products/${encodeURIComponent(productId)}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ options })
@@ -1639,7 +1669,7 @@ export async function deleteCatalogProduct(
     productId: string
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/catalog/products/${encodeURIComponent(productId)}`, {
+        const response = await mutateWhatsAppCatalog(sessionId, "delete", `/products/${encodeURIComponent(productId)}`, {
             method: "DELETE"
         });
         const data = await response.json();
@@ -2352,7 +2382,7 @@ export async function requestPairingCode(sessionId: string, phone: string): Prom
 
 /**
  * Generate a tenant-scoped WPPConnect session identifier based on admin ID or email.
- * Guarantees zero cross-admin session collisions and prevents session hijacking.
+ * Uses the full normalized identity when deriving the multi-account profile name.
  */
 export function getTenantWhatsAppSessionId(adminIdentifier?: string): string {
     // Single-account mode has exactly one WhatsApp session: the legacy
@@ -2366,16 +2396,9 @@ export function getTenantWhatsAppSessionId(adminIdentifier?: string): string {
     if (!adminIdentifier || !adminIdentifier.trim()) {
         return "luminila";
     }
+    // Use a new namespace so a tenant cannot adopt an ambiguous legacy profile.
     const ident = adminIdentifier.trim().toLowerCase();
-    // Seamless carryover for default primary admin WhatsApp session
-    if (
-        ident === "admin@luminila.com" ||
-        ident === "admin@luminila.local"
-    ) {
-        return "luminila";
-    }
-    const clean = ident.replace(/[^a-z0-9]/g, "_");
-    return `wpp_${clean.slice(0, 32)}`;
+    return `wpp2_${SHA256(ident).toString().slice(0, 56)}`;
 }
 
 export class WhatsAppManager {

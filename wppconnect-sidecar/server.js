@@ -14,6 +14,7 @@ const path = require('path');
 const net = require('net');
 const dns = require('dns').promises;
 const { execSync } = require('child_process');
+const { catalogGrantKey, verifyCatalogGrant } = require('./catalog-authorization');
 
 // Configuration
 const PORT = process.env.WPPCONNECT_PORT || 21465;
@@ -23,6 +24,20 @@ const SECRET_KEY = (process.env.WPPCONNECT_SECRET || '').trim();
 if (SECRET_KEY.length < 16) {
     console.error('[sidecar] WPPCONNECT_SECRET must be set to at least 16 characters. Refusing to start with a default or short token.');
     process.exit(1);
+}
+
+const CATALOG_GRANT_KEY = catalogGrantKey(process.env.WPP_CATALOG_GRANT_KEY, SECRET_KEY);
+
+function requireCatalogGrant(action) {
+    return (req, res, next) => {
+        if (!CATALOG_GRANT_KEY) {
+            return res.status(503).json({ success: false, error: 'Catalog authorization is not configured' });
+        }
+        if (!verifyCatalogGrant(CATALOG_GRANT_KEY, req.params.session, action, req.get('X-WPP-Catalog-Grant'))) {
+            return res.status(403).json({ success: false, error: 'Catalog authorization denied' });
+        }
+        next();
+    };
 }
 
 function safeEqual(a, b) {
@@ -215,7 +230,7 @@ app.use((req, res, next) => {
 app.use(cors({
     origin: corsOrigin,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Api-Key'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Api-Key', 'X-WPP-Catalog-Grant'],
     // Auth is the Authorization/x-api-key header, never a cookie, so credentialed
     // CORS is not needed and only widens what a local page can do (SIDE-8).
     credentials: false
@@ -2115,7 +2130,7 @@ app.get('/api/:session/catalog/collections', async (req, res) => {
 });
 
 // Create a catalog collection
-app.post('/api/:session/catalog/collections', async (req, res) => {
+app.post('/api/:session/catalog/collections', requireCatalogGrant('update'), async (req, res) => {
     const { session } = req.params;
     const { name, productIds } = req.body;
     const sessionData = sessions.get(session);
@@ -2138,7 +2153,7 @@ app.post('/api/:session/catalog/collections', async (req, res) => {
 });
 
 // Edit a catalog collection (rename, add or remove products)
-app.put('/api/:session/catalog/collections/:collectionId', async (req, res) => {
+app.put('/api/:session/catalog/collections/:collectionId', requireCatalogGrant('update'), async (req, res) => {
     const { session, collectionId } = req.params;
     const { name, collectionName, productsToAdd, productsToRemove } = req.body;
     const sessionData = sessions.get(session);
@@ -2163,7 +2178,7 @@ app.put('/api/:session/catalog/collections/:collectionId', async (req, res) => {
 });
 
 // Delete a catalog collection
-app.delete('/api/:session/catalog/collections/:collectionId', async (req, res) => {
+app.delete('/api/:session/catalog/collections/:collectionId', requireCatalogGrant('update'), async (req, res) => {
     const { session, collectionId } = req.params;
     const sessionData = sessions.get(session);
 
@@ -2180,7 +2195,7 @@ app.delete('/api/:session/catalog/collections/:collectionId', async (req, res) =
 });
 
 // Enable or disable the WhatsApp cart on the business catalog
-app.post('/api/:session/catalog/cart-enabled', async (req, res) => {
+app.post('/api/:session/catalog/cart-enabled', requireCatalogGrant('update'), async (req, res) => {
     const { session } = req.params;
     const { enabled } = req.body;
     const sessionData = sessions.get(session);
@@ -2198,7 +2213,7 @@ app.post('/api/:session/catalog/cart-enabled', async (req, res) => {
 });
 
 // Add an extra image to a catalog product (products support several images)
-app.post('/api/:session/catalog/products/:productId/image', async (req, res) => {
+app.post('/api/:session/catalog/products/:productId/image', requireCatalogGrant('update'), async (req, res) => {
     const { session, productId } = req.params;
     const { base64, imageUrl } = req.body;
     const sessionData = sessions.get(session);
@@ -2217,7 +2232,7 @@ app.post('/api/:session/catalog/products/:productId/image', async (req, res) => 
 });
 
 // Remove an extra image from a catalog product (index-based, as WPPConnect exposes it)
-app.delete('/api/:session/catalog/products/:productId/image/:imageIndex', async (req, res) => {
+app.delete('/api/:session/catalog/products/:productId/image/:imageIndex', requireCatalogGrant('update'), async (req, res) => {
     const { session, productId, imageIndex } = req.params;
     const sessionData = sessions.get(session);
 
@@ -3268,7 +3283,7 @@ app.get('/api/:session/catalog/products/:productId', async (req, res) => {
 });
 
 // Create product
-app.post('/api/:session/catalog/products', async (req, res) => {
+app.post('/api/:session/catalog/products', requireCatalogGrant('create'), async (req, res) => {
     const { session } = req.params;
     const { name, image, imageBase64, imageUrl, price, currency, isHidden, url, retailerId, description } = req.body;
     const sessionData = sessions.get(session);
@@ -3312,7 +3327,7 @@ app.post('/api/:session/catalog/products', async (req, res) => {
 });
 
 // Edit product
-app.put('/api/:session/catalog/products/:productId', async (req, res) => {
+app.put('/api/:session/catalog/products/:productId', requireCatalogGrant('update'), async (req, res) => {
     const { session, productId } = req.params;
     const rawOptions = req.body.options && typeof req.body.options === 'object' ? req.body.options : req.body;
     const sessionData = sessions.get(session);
@@ -3415,7 +3430,7 @@ app.put('/api/:session/catalog/products/:productId', async (req, res) => {
 });
 
 // Delete product
-app.delete('/api/:session/catalog/products/:productId', async (req, res) => {
+app.delete('/api/:session/catalog/products/:productId', requireCatalogGrant('delete'), async (req, res) => {
     const { session, productId } = req.params;
     const sessionData = sessions.get(session);
 

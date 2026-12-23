@@ -1,13 +1,8 @@
 import { pb, sanitizeFilter, getCurrentTenantEmail } from '@/lib/pocketbase';
 import { Product } from '@/types/database';
-import { getWhatsAppUrl, whatsappManager, getWppConnectSecret } from '@/lib/whatsapp';
+import { getWhatsAppUrl, getTenantWhatsAppSessionId, getWppConnectSecret, mutateWhatsAppCatalog } from '@/lib/whatsapp';
 import { resolveProductCatalogImage } from '@/lib/whatsapp-catalog';
 import { getChannelPrice } from '@/lib/channel-pricing';
-
-const SIDECAR_URL = {
-    toString() { return `${getWhatsAppUrl()}/api/${whatsappManager.getSessionIdSafe() || 'luminila'}`; },
-    valueOf() { return `${getWhatsAppUrl()}/api/${whatsappManager.getSessionIdSafe() || 'luminila'}`; }
-} as unknown as string;
 
 function humanPaceDelay(): Promise<void> {
     const ms = Math.round(1400 + Math.random() * 1800);
@@ -63,6 +58,7 @@ export async function syncCatalog() {
     if (!tenantEmail || tenantEmail === 'default') {
         return { success: false, error: 'No authenticated tenant for catalog sync' };
     }
+    const session = getTenantWhatsAppSessionId(tenantEmail);
     let logData;
     try {
         logData = await pb.collection('catalog_sync_logs').create({
@@ -98,7 +94,7 @@ export async function syncCatalog() {
         // recreated every active SKU in WhatsApp (SYN-4).
         let catalogFetched = false;
         try {
-            const res = await fetch(`${SIDECAR_URL}/catalog/products`, withSidecarAuth());
+            const res = await fetch(`${getWhatsAppUrl()}/api/${session}/catalog/products`, withSidecarAuth());
             if (!res.ok) throw new Error('Sidecar unreachable');
             const json = await res.json();
             if (!json.success) throw new Error('Sidecar returned an unsuccessful catalog response');
@@ -141,19 +137,19 @@ export async function syncCatalog() {
                 if (p.is_active) {
                     if (!waP) {
                         await humanPaceDelay();
-                        await createProductInWhatsApp(p as unknown as Product);
+                        await createProductInWhatsApp(session, p as unknown as Product);
                         added++;
                     } else {
                         if (waP.price !== targetPrice || waP.name !== p.name) {
                             await humanPaceDelay();
-                            await updateProductInWhatsApp(waP.id, p as unknown as Product);
+                            await updateProductInWhatsApp(session, waP.id, p as unknown as Product);
                             updated++;
                         }
                     }
                 } else {
                     if (waP) {
                         await humanPaceDelay();
-                        await deleteProductInWhatsApp(waP.id);
+                        await deleteProductInWhatsApp(session, waP.id);
                         deleted++;
                     }
                 }
@@ -195,7 +191,7 @@ export async function syncCatalog() {
 }
 
 // Helpers
-async function createProductInWhatsApp(p: Product) {
+async function createProductInWhatsApp(session: string, p: Product) {
     const resolvedImage = resolveProductCatalogImage({
         id: p.id,
         image_data: (p as unknown as Record<string, unknown>).image_data as string | undefined,
@@ -213,16 +209,16 @@ async function createProductInWhatsApp(p: Product) {
         image: resolvedImage
     };
 
-    const res = await fetch(`${SIDECAR_URL}/catalog/products`, withSidecarAuth({
+    const res = await mutateWhatsAppCatalog(session, 'create', '/products', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
-    }));
+    });
 
     if (!res.ok) throw new Error(`Create failed: ${res.statusText}`);
 }
 
-async function updateProductInWhatsApp(waId: string, p: Product) {
+async function updateProductInWhatsApp(session: string, waId: string, p: Product) {
     const payload = {
         options: {
             name: p.name,
@@ -232,18 +228,18 @@ async function updateProductInWhatsApp(waId: string, p: Product) {
         }
     };
 
-    const res = await fetch(`${SIDECAR_URL}/catalog/products/${waId}`, withSidecarAuth({
+    const res = await mutateWhatsAppCatalog(session, 'update', `/products/${encodeURIComponent(waId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
-    }));
+    });
 
     if (!res.ok) throw new Error(`Update failed: ${res.statusText}`);
 }
 
-async function deleteProductInWhatsApp(waId: string) {
-    const res = await fetch(`${SIDECAR_URL}/catalog/products/${waId}`, withSidecarAuth({
+async function deleteProductInWhatsApp(session: string, waId: string) {
+    const res = await mutateWhatsAppCatalog(session, 'delete', `/products/${encodeURIComponent(waId)}`, {
         method: 'DELETE'
-    }));
+    });
     if (!res.ok) throw new Error(`Delete failed: ${res.statusText}`);
 }
