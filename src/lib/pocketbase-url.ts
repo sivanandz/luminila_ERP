@@ -22,6 +22,26 @@ export interface PocketBaseUrlContext {
 
 export const LOCAL_POCKETBASE_URL = "http://127.0.0.1:8090";
 
+/**
+ * Transport policy for password sign-in: credentials must not travel in
+ * cleartext. Only loopback (the operator's own machine) and the desktop shell
+ * may use http; every LAN or tunnel host needs TLS.
+ */
+export function allowsLoginTransport(rawUrl: string, surface: "page" | "pocketbase"): boolean {
+    let url: URL;
+    try {
+        url = new URL(rawUrl);
+    } catch {
+        return false;
+    }
+    if (url.protocol === "https:") return true;
+    const host = url.hostname.toLowerCase();
+    if (surface === "page" && (host === "tauri.localhost" || host === "localhost")
+        && (url.protocol === "http:" || url.protocol === "tauri:")) return true;
+    return url.protocol === "http:"
+        && (host === "localhost" || host === "127.0.0.1" || host === "[::1]");
+}
+
 function normalizeUrl(value: string | null | undefined): string {
     return (value || "").trim().replace(/\/+$/, "");
 }
@@ -104,6 +124,8 @@ export function resolvePocketBaseBaseUrl(context: PocketBaseUrlContext): string 
     const userAgent = (context.userAgent || "").toLowerCase();
 
     if (hostname === "tauri.localhost") {
+        // The Android emulator reaches the host over http on a LAN address, but
+        // the login transport check refuses cleartext credentials off loopback.
         return userAgent.includes("android")
             ? "http://10.0.2.2:8090"
             : LOCAL_POCKETBASE_URL;

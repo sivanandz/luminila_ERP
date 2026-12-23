@@ -221,16 +221,27 @@ export async function resolveStockTargets(
                 }
                 if (!targetVariantId) continue;
                 const compVariant = await db.collection('product_variants').getOne<VariantRecord>(targetVariantId).catch(() => null);
-                if (compVariant) {
-                    targets.push({
-                        kind: 'variant',
-                        id: compVariant.id,
-                        productId: comp.product_id || product.id,
-                        name: comp.name || name,
-                        quantity: quantity * (Number(comp.quantity) || 1),
-                        stockLevel: Number(compVariant.stock_level ?? 0),
-                    });
+                if (!compVariant) continue;
+                // A bundle's component must belong to the same tenant and to the
+                // product the bundle names: an unchecked component id would let
+                // a stock update decrement another tenant's variant.
+                if (comp.product_id && compVariant.product && compVariant.product !== comp.product_id) {
+                    throw new VariantMismatchError(comp.product_id, targetVariantId);
                 }
+                const compProduct = compVariant.product
+                    ? await db.collection('products').getOne<{ account_email?: string }>(compVariant.product).catch(() => null)
+                    : null;
+                if (account.accountEmail && compVariant.account_email && compVariant.account_email !== account.accountEmail) {
+                    throw new StockTenantMismatchError(comp.product_id || compVariant.product || targetVariantId);
+                }
+                targets.push({
+                    kind: 'variant',
+                    id: compVariant.id,
+                    productId: comp.product_id || compVariant.product || product.id,
+                    name: comp.name || name,
+                    quantity: quantity * Math.max(1, Number(comp.quantity) || 1),
+                    stockLevel: Number(compVariant.stock_level ?? 0),
+                });
             }
             continue;
         }

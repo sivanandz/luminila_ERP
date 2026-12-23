@@ -452,10 +452,12 @@ async function assertVariantOwned(variantId: string | undefined): Promise<void> 
 }
 
 /** Stable 15-char id for a credit-note approval claim (S-13). */
-function creditNoteClaimId(noteId: string): string {
+function creditNoteClaimId(noteId: string, kind = 'approval'): string {
     let hash = 2166136261 >>> 0;
-    for (let index = 0; index < noteId.length; index += 1) {
-        hash ^= noteId.charCodeAt(index);
+    // Approval keeps its original id so a claim left by an earlier build still collides.
+    const input = kind === 'approval' ? noteId : `${kind}:${noteId}`;
+    for (let index = 0; index < input.length; index += 1) {
+        hash ^= input.charCodeAt(index);
         hash = Math.imul(hash, 16777619) >>> 0;
     }
     return `cna${hash.toString(36).padStart(12, '0').slice(0, 12)}`;
@@ -496,6 +498,41 @@ async function releaseCreditNoteApprovalClaim(noteId: string): Promise<void> {
     await pb.collection('activity_logs').delete(creditNoteClaimId(noteId)).catch((err) =>
         console.error(`[returns] Could not release the approval claim for ${noteId}:`, err)
     );
+}
+
+/**
+ * INV-GST-6: one settlement claim shared by refund and exchange. Both used to
+ * write an unconditional status and then re-read their own reference; two
+ * overlapping settlements could each see their reference and both pay out.
+ * The deterministic-id create is PocketBase-atomic, so exactly one contender
+ * gets the row and every later effect belongs to that one settlement.
+ */
+async function claimCreditNoteSettlement(noteId: string, tenantEmail: string): Promise<boolean> {
+    try {
+        await pb.collection('activity_logs').create({
+            id: creditNoteClaimId(noteId, 'settlement'),
+            account_email: tenantEmail,
+            entity_type: 'credit_note_settlement_claim',
+            entity_id: noteId,
+            action: 'settle',
+            description: `Idempotency claim: refund/exchange settlement for credit note ${noteId}`,
+        });
+        return true;
+    } catch (err) {
+        if (isDuplicateIdError(err)) return false;
+        throw err;
+    }
+}
+
+/** Release the settlement lease when the settlement failed before moving money. */
+async function releaseCreditNoteSettlementClaim(noteId: string): Promise<void> {
+    await pb.collection('activity_logs').delete(creditNoteClaimId(noteId, 'settlement')).catch((err) =>
+        console.error(`[returns] Could not release the settlement claim for ${noteId}:`, err)
+    );
+}
+
+function settlementClaimTenant(owner?: string): string {
+    return String(owner || '').trim().toLowerCase() || accountScopeEmail();
 }
 
 export async function approveCreditNote(id: string, options?: ApproveCreditNoteOptions): Promise<void> {
@@ -777,6 +814,11 @@ export async function processRefund(
         throw new Error(`Credit note ${cn.credit_note_number || id} must be approved before it can be refunded`);
     }
 
+    // INV-GST-6: a shared claim guarantees exactly one settlement per note.
+    if (!(await claimCreditNoteSettlement(id, settlementClaimTenant(cn.account_email)))) {
+        throw new Error('This credit note is already being settled by another session.');
+    }
+
     // Withhold any QC restocking / reverse-logistics deduction recorded at
     // approval: the customer gets the net amount, not the gross note (RET-10).
     const deduction = parseQcDeduction(cn.notes);
@@ -910,8 +952,10 @@ export async function processRefund(
     );
 
     if (!recorded) {
-        // Nothing reached the drawer, so put the note back to approved and let
-        // the caller retry instead of leaving a refunded note with no cash trail.
+        // Nothing reached the drawer, so put the note back to approved and
+        // release the claim so the caller can retry instead of leaving a
+        // refunded note with no cash trail.
+        await releaseCreditNoteSettlementClaim(id);
         await pb.collection('credit_notes')
             .update(id, { status: 'approved', refund_method: '', refund_reference: '', refunded_at: '' })
             .catch(() => {});
@@ -1431,6 +1475,9 @@ export async function processExchange(
         // INV-GST-6: claim the note before any stock or money moves. Without an
         // atomic claim the same approved note could be BOTH refunded and
         // exchanged by two terminals (both passed the status check).
+        if (!(await claimCreditNoteSettlement(creditNoteId, settlementClaimTenant(accountScopeEmail())))) {
+            throw new Error('This credit note is already being settled by another session.');
+        }
         const claimToken = `EXCHANGE-CLAIM-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
         await pb.collection('credit_notes').update(creditNoteId, {
             status: 'exchanged',
@@ -1573,6 +1620,8 @@ export async function processExchange(
         }
     } catch (err) {
         await rollbackExchange();
+        // The settlement never completed, so release the shared claim for a retry.
+        await releaseCreditNoteSettlementClaim(creditNoteId);
         throw err;
     }
 

@@ -299,8 +299,25 @@ export async function getWhatsAppCatalogInventory(
     return { products, variants };
 }
 
+/**
+ * The product must belong to the tenant signed in right NOW: a pending catalog
+ * operation retained from before an account switch would otherwise update a
+ * matching product in the newly authenticated tenant.
+ */
+async function requireCurrentTenantProduct(productId: string): Promise<void> {
+    const tenant = getCurrentTenantEmail();
+    if (!tenant || tenant === 'default') throw new Error('No tenant account resolved; refusing catalog write.');
+    const owner = String((await pb.collection('products').getOne<{ account_email?: string }>(productId)).account_email || '')
+        .trim()
+        .toLowerCase();
+    if (owner && owner !== tenant.trim().toLowerCase()) {
+        throw new Error('Product does not belong to the signed-in store.');
+    }
+}
+
 /** Store a channel price on the product and record the sync timestamp. */
 export async function setWhatsAppCatalogPrice(productId: string, price: number): Promise<void> {
+    await requireCurrentTenantProduct(productId);
     const product = await pb.collection('products').getOne<{ channel_prices?: Record<string, number> }>(productId);
     await pb.collection('products').update(productId, {
         channel_prices: {
@@ -317,6 +334,7 @@ function this_normalisePrice(value: number): number {
 
 /** Touch the sync timestamp after pushing a price to WhatsApp. */
 export async function markWhatsAppCatalogSynced(productId: string): Promise<void> {
+    await requireCurrentTenantProduct(productId);
     await pb.collection('products').update(productId, {
         whatsapp_last_synced: new Date().toISOString(),
     }).catch(() => {});
@@ -324,6 +342,7 @@ export async function markWhatsAppCatalogSynced(productId: string): Promise<void
 
 /** Link a WhatsApp catalog item to an inventory product. */
 export async function linkWhatsAppCatalogItem(productId: string, catalogItemId: string): Promise<void> {
+    await requireCurrentTenantProduct(productId);
     await pb.collection('products').update(productId, {
         whatsapp_catalog_id: catalogItemId,
         whatsapp_last_synced: new Date().toISOString(),
@@ -332,5 +351,6 @@ export async function linkWhatsAppCatalogItem(productId: string, catalogItemId: 
 
 /** Remove the catalog link, keeping the product record intact. */
 export async function unlinkWhatsAppCatalogItem(productId: string): Promise<void> {
+    await requireCurrentTenantProduct(productId);
     await pb.collection('products').update(productId, { whatsapp_catalog_id: "" });
 }

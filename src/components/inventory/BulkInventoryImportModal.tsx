@@ -20,6 +20,7 @@ import {
     Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { usePermissions } from "@/hooks/usePermissions";
 import {
     parseInventoryImportFile,
     commitBulkInventoryImport,
@@ -47,6 +48,10 @@ export function BulkInventoryImportModal({
     const [isCommitting, setIsCommitting] = useState(false);
     const [activeTab, setActiveTab] = useState<"valid" | "errors">("valid");
     const [poReference, setPoReference] = useState<string>(defaultPoReference || "");
+    // The import creates products, so it needs product-creation authority.
+    // The modal is also the only trusted UI gate before the writes.
+    const { canMutateCatalog, loading: permissionsLoading } = usePermissions();
+    const canImport = !permissionsLoading && canMutateCatalog("create");
 
     // Synchronize defaultPoReference when modal opens or prop changes
     React.useEffect(() => {
@@ -100,6 +105,10 @@ export function BulkInventoryImportModal({
 
     const handleCommit = async () => {
         if (!parseResult || parseResult.validRows.length === 0) return;
+        if (!canImport) {
+            toast.error("You do not have permission to create products.");
+            return;
+        }
 
         setIsCommitting(true);
         try {

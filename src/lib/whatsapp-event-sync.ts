@@ -89,6 +89,12 @@ interface StoredCatalogIdentity {
 const pendingSettleTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; action: CatalogSyncAction }>();
 const selfUpdateSuppression = new Map<string, number>();
 const taskQueue: QueuedCatalogTask[] = [];
+/**
+ * Tenant the in-memory queue belongs to. The module singleton survives an SPA
+ * account switch, so every queue entry point resets retained tasks first;
+ * otherwise tenant A's tasks run against tenant B's catalog session.
+ */
+let taskQueueTenant: string | null = null;
 
 let isWorkerRunning = false;
 let workerTimer: ReturnType<typeof setTimeout> | null = null;
@@ -206,8 +212,26 @@ function persistQueue(): void {
     }
 }
 
+/**
+ * Reset the module-level queue when the signed-in tenant changes. The queue
+ * and settle timers are singletons: retained tasks from the previous account
+ * would otherwise run (and delete catalog items) against the new tenant's
+ * WhatsApp session.
+ */
+function ensureQueueTenant(): void {
+    const tenant = getCurrentTenantEmail();
+    if (taskQueueTenant === tenant) return;
+    taskQueueTenant = tenant;
+    taskQueue.length = 0;
+    for (const settle of pendingSettleTimers.values()) {
+        clearTimeout(settle.timer);
+    }
+    pendingSettleTimers.clear();
+}
+
 function restorePersistedQueue(): void {
     if (typeof window === 'undefined') return;
+    ensureQueueTenant();
     try {
         const raw = localStorage.getItem(getPersistedQueueKey());
         if (!raw) return;
@@ -487,8 +511,12 @@ export function queueProductCatalogSync(
     const settleMs = humanDelayMs(SETTLE_MIN_MS, SETTLE_MAX_MS);
     emitTelemetry({ workerState: isWorkerRunning ? currentTelemetry.workerState : 'settling' });
 
+    // The settle timer outlives an SPA account switch; drop the task instead of
+    // handing it to the next tenant's queue and WhatsApp session.
+    const scheduledTenant = getCurrentTenantEmail();
     const timer = setTimeout(() => {
         pendingSettleTimers.delete(productId);
+        if (getCurrentTenantEmail() !== scheduledTenant) return;
         enqueueSettledTask({
             productId,
             action: mergedAction,
@@ -504,6 +532,7 @@ export function queueProductCatalogSync(
 }
 
 function enqueueSettledTask(task: QueuedCatalogTask): void {
+    ensureQueueTenant();
     const existingIdx = taskQueue.findIndex((t) => t.productId === task.productId);
     if (existingIdx >= 0) {
         const prev = taskQueue[existingIdx];
@@ -561,6 +590,8 @@ function getRateLimitWaitMs(): number {
 
 async function processNextCatalogTask(): Promise<void> {
     if (isWorkerRunning) return;
+    // Retained tasks from a previous tenant must not run against this tenant's session.
+    ensureQueueTenant();
     if (!isAutoSyncEnabled() || taskQueue.length === 0) {
         emitTelemetry({ workerState: 'idle', currentProductName: undefined, nextRunAt: undefined });
         return;

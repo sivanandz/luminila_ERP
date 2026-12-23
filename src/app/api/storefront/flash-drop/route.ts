@@ -742,6 +742,8 @@ async function handlePayIntent(
     }
 
     if (!salesOrder) {
+        // Anonymous checkout: the phone is unverified, so delivery details stay
+        // on the order and never overwrite an existing customer's profile.
         const customer = await upsertChannelCustomer(client, {
             tenantEmail: accountEmail,
             name: String(body.name || "").trim() || "WhatsApp Customer",
@@ -752,7 +754,7 @@ async function handlePayIntent(
             stateCode: buyerStateCode,
             pincode: String(body.pincode || "").trim(),
             source: "whatsapp_flash_drop",
-        });
+        }, { identityVerified: false });
 
         const createdOrder = await client.collection("sales_orders").create({
             order_number: orderNumber,

@@ -70,7 +70,8 @@ export function canonicalPhone(phone: string): string {
  */
 export async function upsertChannelCustomer(
     client: PocketBase,
-    input: ChannelCustomerInput
+    input: ChannelCustomerInput,
+    options: { identityVerified?: boolean } = {}
 ): Promise<{ id: string; existed: boolean }> {
     const suffix = phoneSuffix(input.phone);
     let existing: {
@@ -105,6 +106,12 @@ export async function upsertChannelCustomer(
 
     if (existing) {
         // Backfill blanks only; never overwrite what the store already knows.
+        // An anonymous caller (guest checkout) supplies unverified contact data:
+        // filling the saved profile from it would let anyone edit a stranger's
+        // address by typing their phone number. Only a verified session may.
+        if (!options.identityVerified) {
+            return { id: existing.id, existed: true };
+        }
         const updates: Record<string, string | boolean> = {};
         const merge = (field: string, incoming?: string) => {
             const value = (incoming || '').trim();

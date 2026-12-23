@@ -12,6 +12,7 @@
 
 import { ClientResponseError } from 'pocketbase';
 import { pb, accountScopeEmail, sanitizeFilter, getTenantStorageKey } from './pocketbase';
+import { isSingleAccountMode, SINGLE_ACCOUNT_EMAIL } from './deployment-mode';
 import { recordConsentEvent } from './consent-ledger';
 import {
     phoneFromChatId,
@@ -1308,6 +1309,10 @@ function isNotFoundError(err: unknown): boolean {
  * and the module scope is the fallback.
  */
 function tenantEmailForClient(db: typeof pb): string {
+    // Single mode has one account: a server client is authenticated as the database
+    // superuser, whose login is the service identity, not the tenant that owns a STOP
+    // withdrawal. Mirrors accountScopeEmail() and the consent ledger's tenantEmail().
+    if (isSingleAccountMode()) return SINGLE_ACCOUNT_EMAIL;
     const record = db.authStore.record as { email?: string; account_email?: string } | null;
     const fromClient = String(record?.account_email || record?.email || '').trim().toLowerCase();
     return fromClient || tenantScopeEmail();

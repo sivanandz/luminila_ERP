@@ -333,27 +333,32 @@ export async function saveProvider(
     const rows = await listProviderRows(adminClient, accountEmail);
     const existing = options.providerId ? rows.find((row) => row.id === options.providerId) : undefined;
     if (options.providerId && !existing) throw new AiConfigError('Provider not found.', 'provider_not_found');
+    // A stored key and its custom headers belong to the origin they were saved
+    // for: an edit that changes scheme, host or port must not carry them over
+    // to the new endpoint (AI-1).
+    const previousOrigin = originOf(existing?.base_url ?? '');
+    const retainCredentials = previousOrigin !== '' && previousOrigin === originOf(input.baseUrl);
 
     const payload: Record<string, unknown> = {
         account_email: accountEmail,
         name: input.name,
         base_url: input.baseUrl,
         model: input.model,
+        // Write the destination and credentials together. An omitted field in
+        // a partial update could retain credentials from a concurrent save.
+        custom_headers: input.customHeaders ?? (
+            retainCredentials ? parseJsonField<Record<string, string>>(existing?.custom_headers, {}) : {}
+        ),
     };
-    // On update only touch fields the caller actually sent: a name/model edit
-    // must not silently re-enable a disabled provider, re-enable tools or wipe
-    // custom headers.
-    if (input.customHeaders !== undefined) payload.custom_headers = input.customHeaders;
+    // A name/model edit must not silently re-enable a disabled provider or its tools.
     if (input.supportsTools !== undefined) payload.supports_tools = input.supportsTools;
     if (input.enabled !== undefined) payload.enabled = input.enabled;
     if (!existing) {
-        payload.custom_headers = input.customHeaders ?? {};
         payload.supports_tools = input.supportsTools !== false;
         payload.enabled = input.enabled !== false;
     } else {
         // Explicitly carry the current values through so a partial edit cannot
         // reset them (and so the captured update payload is auditable).
-        if (input.customHeaders === undefined) payload.custom_headers = parseJsonField<Record<string, string>>(existing.custom_headers, {});
         if (input.supportsTools === undefined) payload.supports_tools = existing.supports_tools !== false;
         if (input.enabled === undefined) payload.enabled = existing.enabled !== false;
     }
@@ -363,6 +368,8 @@ export async function saveProvider(
     if (input.maxTokensParam) payload.max_tokens_param = input.maxTokensParam;
     if (typeof input.apiKey === 'string') {
         payload.api_key = input.apiKey.trim() ? encryptProviderKey(input.apiKey.trim(), env) : '';
+    } else if (existing) {
+        payload.api_key = retainCredentials ? existing.api_key ?? '' : '';
     }
     const shouldBeDefault = input.isDefault === true || (!existing && rows.length === 0);
     if (shouldBeDefault) payload.is_default = true;

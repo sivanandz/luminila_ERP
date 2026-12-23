@@ -616,8 +616,9 @@ export async function POST(req: Request) {
                 );
             }
 
-            // Find or create the customer, merging email/state/address into the
-            // profile when the CRM is missing them (gaps A1/A2/F4).
+            // Find or create the customer. The phone was verified against the
+            // signed storefront session above, so merging email/state/address
+            // into the profile is safe here (gaps A1/A2/F4).
             const customer = await upsertChannelCustomer(client, {
                 tenantEmail: boundAdminEmail,
                 name: body.customerName,
@@ -633,7 +634,7 @@ export async function POST(req: Request) {
                 gstin: buyerGstin || undefined,
                 companyName: buyerCompany || undefined,
                 billingAddress: billingAddressLineRaw || undefined,
-            });
+            }, { identityVerified: true });
             const customerId = customer.id;
 
             // Validate items and verify pricing strictly from database

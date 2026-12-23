@@ -25,6 +25,8 @@ export interface PendingMutation {
     error?: string;
     /** Tenant that queued the mutation; replay must not cross tenants (P14). */
     accountEmail?: string;
+    /** Account that queued it; replay under another user is refused (P15). */
+    userEmail?: string;
     /** Deterministic record id so a lost-response retry cannot duplicate (P3). */
     clientRecordId?: string;
     deadLetteredAt?: number;
@@ -166,6 +168,9 @@ export class OfflineQueue {
                 : data,
             retries: 0,
             accountEmail,
+            // P15: the replay must run as the user who queued it, never as a
+            // later administrator on the same tenant.
+            userEmail: String(pb.authStore.model?.email || '').trim().toLowerCase() || undefined,
             clientRecordId: action === 'create' ? clientRecordIdFor(id) : undefined,
         };
 
@@ -293,13 +298,26 @@ export class OfflineQueue {
         let processed = 0;
         let failed = 0;
         const currentTenant = getCurrentTenantEmail();
+        const currentUser = String(pb.authStore.model?.email || '').trim().toLowerCase();
+        // P15: a drain that started under one session must stop when that session
+        // ends or is replaced; otherwise the rest of the queue replays with the
+        // new account's credentials.
+        const sessionIntact = () =>
+            getCurrentTenantEmail() === currentTenant &&
+            (String(pb.authStore.model?.email || '').trim().toLowerCase() === currentUser);
 
         // D-03: any throw in the drain must still release the flush lock, or
         // every later "online"/manual drain silently reports success forever.
         try {
         for (const mutation of queue) {
+            // P15: stop the whole drain once the session changed mid-flight.
+            if (!sessionIntact()) break;
             // P14: never replay one tenant's mutation under another account.
             if (mutation.accountEmail && currentTenant && mutation.accountEmail !== currentTenant) {
+                continue;
+            }
+            // P15: and never replay a limited user's mutation with a later user's rights.
+            if (mutation.userEmail && currentUser && mutation.userEmail !== currentUser) {
                 continue;
             }
             // P3: a poison mutation must not retry forever.

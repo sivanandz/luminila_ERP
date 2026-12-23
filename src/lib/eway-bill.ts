@@ -13,6 +13,7 @@ import { isValidGstin as isValidGstinChecksum } from './gstin';
 import { canActOnTenant, getCurrentTenantEmail, pb, sanitizeFilter } from './pocketbase';
 import { getStoreSettings, type Invoice, type InvoiceItem } from './invoice';
 import { getEwayBillConfig as loadEwayBillCredentials } from './eway-bill-settings';
+import { getCurrentUserPermissions, isAdmin } from './rbac';
 import CryptoJS from 'crypto-js';
 
 // ============================================
@@ -764,6 +765,21 @@ export async function recordManualEwayBill(
     const invoice = await pb.collection('invoices').getOne<Invoice & { account_email?: string; notes?: string }>(invoiceId);
     if (!canActOnTenant(invoice.account_email)) {
         throw new Error('Cannot update E-Way Bill: invoice not found for this account.');
+    }
+    // Writing the EWB number, validity, vehicle and transporter is an invoice
+    // update, so the role map must grant it: Staff may only create, read and
+    // print invoices and must not rewrite a document's transport details.
+    const userId = pb.authStore.model?.id;
+    const mayUpdateInvoice = pb.authStore.isSuperuser
+        || (userId ? await isAdmin(userId) : false)
+        || ((await getCurrentUserPermissions()).invoices || []).includes('update');
+    if (!mayUpdateInvoice) {
+        throw new Error('Only an admin or a role with invoice update permission can change E-Way Bill details.');
+    }
+    // A trashed or cancelled document is inert; recording transport details on
+    // it would resurrect a cancelled EWB as "generated".
+    if (invoice.is_deleted || invoice.status === 'cancelled' || invoice.eway_bill_status === 'cancelled') {
+        throw new Error('Cannot update E-Way Bill: invoice is in trash or cancelled.');
     }
     const payload: Record<string, unknown> = {
         eway_bill_no: cleanEwb,

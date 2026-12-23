@@ -841,6 +841,26 @@ export async function commitBulkInventoryImport(
     // accountScopeEmail() returns '' instead, so refuse to import unscoped.
     const accountEmail = accountScopeEmail() || (pbClient.authStore.model as { email?: string } | null)?.email || '';
     if (!accountEmail) throw new Error('Bulk import requires a signed-in tenant.');
+    // The import creates active products, variants and restock movements: a
+    // Staff/Viewer session without product-creation authority must be refused
+    // here as well as in the UI, because PocketBase's tenant rules alone admit it.
+    const isSuperuser = Boolean((pbClient.authStore as unknown as { isSuperuser?: boolean }).isSuperuser);
+    if (!isSuperuser) {
+        const userId = pbClient.authStore.model?.id || '';
+        const links = userId
+            ? await pbClient.collection('user_roles').getFullList({
+                filter: `user="${sanitizeFilter(userId)}" && account_email="${sanitizeFilter(accountEmail)}"`,
+                expand: 'role',
+            }).catch(() => [])
+            : [];
+        const allowed = links.some((link) => {
+            const role = link.expand?.role as { name?: string; permissions?: Record<string, string[]> } | undefined;
+            if (!role) return false;
+            if (role.name === 'Admin') return true;
+            return Array.isArray(role.permissions?.products) && role.permissions.products.includes('create') && role.permissions.inventory?.includes('create');
+        });
+        if (!allowed) throw new Error('You do not have permission to import inventory.');
+    }
     const importedProducts: { id: string; name: string; sku: string; stock: number; cost_price?: number }[] = [];
     const errors: { rowNumber: number; error: string }[] = [];
 

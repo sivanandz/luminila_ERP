@@ -4,7 +4,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { LOCAL_POCKETBASE_URL, resolvePocketBaseBaseUrl } from '../lib/pocketbase-url';
+import { allowsLoginTransport, LOCAL_POCKETBASE_URL, resolvePocketBaseBaseUrl } from '../lib/pocketbase-url';
 
 let passed = 0;
 let failed = 0;
@@ -79,6 +79,23 @@ test('localhost and quick tunnels fall back to the local server', () => {
         resolvePocketBaseBaseUrl({ protocol: 'http:', hostname: 'random.trycloudflare.com' }),
         LOCAL_POCKETBASE_URL
     );
+});
+
+test('password sign-in requires TLS for remote pages and PocketBase destinations', () => {
+    for (const surface of ['page', 'pocketbase'] as const) {
+        for (const url of ['http://192.168.1.20:8090', 'http://server.local:8090',
+            'http://10.0.2.2:8090', 'http://public.example.com', 'http://localhost.example.com',
+            'http://127.0.0.1@public.example.com', '//public.example.com', 'file:///tmp/index.html']) {
+            assert.equal(allowsLoginTransport(url, surface), false, url);
+        }
+        for (const url of ['https://erp.example.com/pb', 'http://localhost:3000',
+            LOCAL_POCKETBASE_URL, 'http://[::1]:3000']) {
+            assert.equal(allowsLoginTransport(url, surface), true, url);
+        }
+    }
+    assert.equal(allowsLoginTransport('http://tauri.localhost/login', 'page'), true);
+    assert.equal(allowsLoginTransport('tauri://localhost/login', 'page'), true);
+    assert.equal(allowsLoginTransport('http://tauri.localhost', 'pocketbase'), false);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
