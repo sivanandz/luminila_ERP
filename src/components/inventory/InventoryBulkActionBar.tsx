@@ -48,6 +48,7 @@ interface BulkProduct {
 
 interface InventoryBulkActionBarProps {
     selectedIds: string[];
+    canUpdateProducts: boolean;
     products: BulkProduct[];
     onClearSelection: () => void;
     onRefresh: () => Promise<void> | void;
@@ -56,6 +57,7 @@ interface InventoryBulkActionBarProps {
 
 export function InventoryBulkActionBar({
     selectedIds,
+    canUpdateProducts,
     products,
     onClearSelection,
     onRefresh,
@@ -111,6 +113,7 @@ async function batchProcess<T>(items: T[], batchSize: number, fn: (item: T) => P
 
     // 2. Bulk Move Tray Location
     const handleConfirmMoveLocation = async (newLocation: string) => {
+        if (!canUpdateProducts) return;
         setBusy(true);
         try {
             await batchProcess(selectedIds, 15, (id) =>
@@ -130,6 +133,7 @@ async function batchProcess<T>(items: T[], batchSize: number, fn: (item: T) => P
 
     // 3. Bulk Price Adjust
     const handleApplyPriceAdjustment = async () => {
+        if (!canUpdateProducts) return;
         const pct = parseFloat(pricePercent);
         const fixed = parseFloat(fixedAdjustment);
         if (isNaN(pct) && isNaN(fixed)) {
@@ -179,6 +183,7 @@ async function batchProcess<T>(items: T[], batchSize: number, fn: (item: T) => P
 
     // 4. Bulk Toggle Active / Inactive
     const handleToggleActive = async (setActive: boolean) => {
+        if (!canUpdateProducts) return;
         setBusy(true);
         try {
             await batchProcess(selectedIds, 15, (id) =>
@@ -246,7 +251,7 @@ async function batchProcess<T>(items: T[], batchSize: number, fn: (item: T) => P
                     <Button
                         size="sm"
                         variant="outline"
-                        disabled={busy}
+                        disabled={busy || !canUpdateProducts}
                         onClick={() => setMoveLocationModalOpen(true)}
                         className="h-8 text-xs border-surface-hover bg-bg-navy/70 text-white hover:bg-bg-navy"
                     >
@@ -258,7 +263,7 @@ async function batchProcess<T>(items: T[], batchSize: number, fn: (item: T) => P
                     <Button
                         size="sm"
                         variant="outline"
-                        disabled={busy}
+                        disabled={busy || !canUpdateProducts}
                         onClick={() => setPriceAdjustModalOpen(true)}
                         className="h-8 text-xs border-surface-hover bg-bg-navy/70 text-white hover:bg-bg-navy hidden sm:flex"
                     >
@@ -269,7 +274,7 @@ async function batchProcess<T>(items: T[], batchSize: number, fn: (item: T) => P
                     {/* Toggle Active */}
                     <DropdownMenu>
                         <DropdownMenuTrigger
-                            disabled={busy}
+                            disabled={busy || !canUpdateProducts}
                             className="inline-flex items-center justify-center rounded-md text-xs font-medium border border-surface-hover bg-bg-navy/70 text-white hover:bg-bg-navy h-8 px-3 transition-colors disabled:opacity-50"
                         >
                             Status

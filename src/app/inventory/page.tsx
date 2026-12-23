@@ -218,8 +218,10 @@ function InventoryContent() {
     const searchParams = useSearchParams();
     // PG-19: destructive handlers re-check the permission; hiding the button is
     // not a security boundary.
-    const { hasPermission, isAdmin } = usePermissions();
-    const canDeleteProducts = () => isAdmin || hasPermission("inventory", "delete");
+    const { canMutateCatalog } = usePermissions();
+    const canCreateProducts = canMutateCatalog("create");
+    const canUpdateProducts = canMutateCatalog("update");
+    const canDeleteProducts = canMutateCatalog("delete");
     const [activeInwardPo, setActiveInwardPo] = useState<string>("");
 
     useEffect(() => {
@@ -418,7 +420,7 @@ function InventoryContent() {
                 setShowQuickAdd(true);
             },
         },
-        !showQuickAdd &&
+        canCreateProducts && !showQuickAdd &&
             !showAddDialog &&
             !showPasteList &&
             !showScanDialog &&
@@ -721,6 +723,7 @@ function InventoryContent() {
 
     // Handle add/edit
     const handleAddProduct = async () => {
+        if (!(isEditMode ? canUpdateProducts : canCreateProducts)) return;
         setFormLoading(true);
         try {
             if (!newProduct.name.trim()) {
@@ -970,6 +973,7 @@ function InventoryContent() {
     };
 
     const handlePublishProduct = async (product: Product) => {
+        if (!canUpdateProducts) return;
         const missing = publishReadiness(product);
         if (missing.length > 0) {
             toast.error(`Add ${missing.join(", ")} before publishing.`);
@@ -1018,6 +1022,7 @@ function InventoryContent() {
     };
 
     const handleArchiveToggle = async (product: Product) => {
+        if (!canUpdateProducts) return;
         const nextActive = product.is_active === false;
         try {
             await updateProduct(product.id, { is_active: nextActive });
@@ -1030,6 +1035,7 @@ function InventoryContent() {
     };
 
     const openEditProduct = (product: Product) => {
+        if (!canUpdateProducts) return;
         setNewProduct({
             name: product.name,
             sku: product.sku,
@@ -1072,7 +1078,7 @@ function InventoryContent() {
     };
 
     const handleDeleteProduct = (id: string) => {
-        if (!canDeleteProducts()) {
+        if (!canDeleteProducts) {
             toast.error("You do not have permission to delete products.");
             return;
         }
@@ -1235,6 +1241,7 @@ function InventoryContent() {
                             Replenish
                         </Button>
                         <Button
+                            disabled={!canCreateProducts}
                             onClick={() => {
                                 setCloneSeed(null);
                                 setShowQuickAdd(true);
@@ -1275,13 +1282,14 @@ function InventoryContent() {
                             <div className="flex items-center gap-2 self-end md:self-auto">
                                 <Button
                                     size="sm"
-                                    onClick={() => setShowBulkImportModal(true)}
+                                    disabled={!canCreateProducts} onClick={() => setShowBulkImportModal(true)}
                                     className="bg-teal-600 hover:bg-teal-500 text-white font-semibold text-xs h-8 px-3 flex items-center gap-1.5 shadow-md"
                                 >
                                     <Upload size={14} /> Bulk Upload Sheet
                                 </Button>
                                 <Button
                                     size="sm"
+                                    disabled={!canCreateProducts}
                                     onClick={() => {
                                         setNewProduct(prev => ({ ...prev, po_reference: activeInwardPo }));
                                         setIsEditMode(false);
@@ -1486,11 +1494,11 @@ function InventoryContent() {
                                     <DropdownMenuSeparator />
                                     <DropdownMenuGroup>
                                     <DropdownMenuLabel>Inventory</DropdownMenuLabel>
-                                    <DropdownMenuItem onClick={() => setShowBulkImportModal(true)}>
+                                    <DropdownMenuItem disabled={!canCreateProducts} onClick={() => setShowBulkImportModal(true)}>
                                         <Upload size={14} />
                                         Import from Excel
                                     </DropdownMenuItem>
-                                    <DropdownMenuItem onClick={() => setShowPasteList(true)}>
+                                    <DropdownMenuItem disabled={!canCreateProducts} onClick={() => setShowPasteList(true)}>
                                         <ClipboardPaste size={14} />
                                         Paste a product list
                                     </DropdownMenuItem>
@@ -1499,6 +1507,7 @@ function InventoryContent() {
                                         Download Excel template
                                     </DropdownMenuItem>
                                     <DropdownMenuItem
+                                        disabled={!canCreateProducts}
                                         onClick={() => {
                                             setIsEditMode(false);
                                             setEditingProductId(null);
@@ -1537,13 +1546,13 @@ function InventoryContent() {
                                             : "Clear the status or category filter, or add a new piece."}
                                     </p>
                                     <div className="mt-4 flex items-center justify-center gap-2">
-                                        <Button onClick={() => setShowQuickAdd(true)} className="h-9 text-xs font-bold">
+                                        <Button disabled={!canCreateProducts} onClick={() => setShowQuickAdd(true)} className="h-9 text-xs font-bold">
                                             <Plus size={14} />
                                             Quick add
                                         </Button>
                                         <Button
                                             variant="outline"
-                                            onClick={() => setShowPasteList(true)}
+                                            disabled={!canCreateProducts} onClick={() => setShowPasteList(true)}
                                             className="h-9 text-xs border-surface-hover/80 bg-transparent text-white hover:bg-surface-hover/40"
                                         >
                                             <ClipboardPaste size={14} />
@@ -1593,10 +1602,10 @@ function InventoryContent() {
                                                 <DropdownMenuContent align="end" className="w-52 bg-surface-navy border-surface-hover text-white">
                                                     <DropdownMenuLabel className="text-[11px] text-moonstone truncate">{product.name}</DropdownMenuLabel>
                                                     <DropdownMenuSeparator />
-                                                    <DropdownMenuItem onClick={() => openEditProduct(product)}>
+                                                    <DropdownMenuItem disabled={!canUpdateProducts} onClick={() => openEditProduct(product)}>
                                                         <Edit size={14} className="mr-2 text-primary" /> Edit & Variants
                                                     </DropdownMenuItem>
-                                                    <DropdownMenuItem onClick={() => {
+                                                    <DropdownMenuItem disabled={!canCreateProducts} onClick={() => {
                                                         setCloneSeed(product);
                                                         setShowQuickAdd(true);
                                                     }}>
@@ -1632,7 +1641,7 @@ function InventoryContent() {
                                                         <History size={14} className="mr-2 text-cyan-400" /> Stock Ledger
                                                     </DropdownMenuItem>
                                                     <DropdownMenuSeparator />
-                                                    <DropdownMenuItem onClick={() => void handleArchiveToggle(product)}>
+                                                    <DropdownMenuItem disabled={!canUpdateProducts} onClick={() => void handleArchiveToggle(product)}>
                                                         {product.is_active === false ? (
                                                             <>
                                                                 <RotateCcw size={14} className="mr-2 text-emerald-400" /> Restore to Catalog
@@ -1644,7 +1653,7 @@ function InventoryContent() {
                                                         )}
                                                     </DropdownMenuItem>
                                                     <DropdownMenuItem
-                                                        onClick={() => handleDeleteProduct(product.id)}
+                                                        disabled={!canDeleteProducts} onClick={() => handleDeleteProduct(product.id)}
                                                         className="text-red-400 focus:text-red-300"
                                                     >
                                                         <Trash2 size={14} className="mr-2" /> Delete Permanently
@@ -1705,9 +1714,10 @@ function InventoryContent() {
                                                 >
                                                     <History size={18} />
                                                 </button>
-                                                <button onClick={() => openEditProduct(product)} className="bg-primary text-primary-foreground p-2 rounded-lg hover:scale-110" title="Edit product & variants"><Edit size={18} /></button>
+                                                <button disabled={!canUpdateProducts} onClick={() => openEditProduct(product)} className="bg-primary text-primary-foreground p-2 rounded-lg hover:scale-110" title="Edit product & variants"><Edit size={18} /></button>
                                                 <button
                                                     type="button"
+                                                    disabled={!canCreateProducts}
                                                     onClick={() => {
                                                         setCloneSeed(product);
                                                         setShowQuickAdd(true);
@@ -1719,13 +1729,13 @@ function InventoryContent() {
                                                 </button>
                                                 <button
                                                     type="button"
-                                                    onClick={() => void handleArchiveToggle(product)}
+                                                    disabled={!canUpdateProducts} onClick={() => void handleArchiveToggle(product)}
                                                     className="bg-amber-600/90 text-white p-2 rounded-lg hover:scale-110"
                                                     title={product.is_active === false ? "Restore to live catalog" : "Archive as draft"}
                                                 >
                                                     {product.is_active === false ? <RotateCcw size={16} /> : <Archive size={16} />}
                                                 </button>
-                                                <button onClick={() => handleDeleteProduct(product.id)} className="bg-red-500 text-white p-2 rounded-lg hover:scale-110" title="Delete product"><Trash2 size={18} /></button>
+                                                <button disabled={!canDeleteProducts} onClick={() => handleDeleteProduct(product.id)} className="bg-red-500 text-white p-2 rounded-lg hover:scale-110" title="Delete product"><Trash2 size={18} /></button>
                                             </div>
                                         </div>
                                         <div>
@@ -1782,6 +1792,7 @@ function InventoryContent() {
                                                     {product.is_active === false && (
                                                         <button
                                                             type="button"
+                                                            disabled={!canUpdateProducts}
                                                             onClick={() => void handlePublishProduct(product)}
                                                             className="text-[10px] font-semibold px-2 py-1 rounded bg-primary/15 text-primary border border-primary/30 hover:bg-primary/25 transition-colors flex items-center gap-1"
                                                             title="Publish to the storefront"
@@ -1850,7 +1861,7 @@ function InventoryContent() {
 
             {/* Quick Add */}
             <QuickAddProductDialog
-                open={showQuickAdd}
+                open={canCreateProducts && showQuickAdd}
                 onOpenChange={(next) => {
                     setShowQuickAdd(next);
                     if (!next) setCloneSeed(null);
@@ -1863,7 +1874,7 @@ function InventoryContent() {
 
             {/* Paste a list */}
             <PasteProductsDialog
-                open={showPasteList}
+                open={canCreateProducts && showPasteList}
                 onOpenChange={setShowPasteList}
                 categories={categories}
                 existingSkus={products.map((product) => product.sku)}
@@ -1875,7 +1886,7 @@ function InventoryContent() {
 
             {/* Add Dialog */}
             <Dialog
-                open={showAddDialog}
+                open={(isEditMode ? canUpdateProducts : canCreateProducts) && showAddDialog}
                 onOpenChange={(open) => {
                     setShowAddDialog(open);
                     if (!open && !formLoading) {
@@ -2572,6 +2583,7 @@ function InventoryContent() {
             {/* Sticky Bottom Action Bar for Bulk Labels, Tray Moves, Price Updates & Broadcast */}
             <InventoryBulkActionBar
                 selectedIds={selectedProductIds}
+                canUpdateProducts={canUpdateProducts}
                 products={products}
                 onClearSelection={() => setSelectedProductIds([])}
                 onRefresh={fetchProducts}
@@ -2740,7 +2752,7 @@ function InventoryContent() {
 
             {/* Bulk Inventory Excel / CSV Import Modal */}
             <BulkInventoryImportModal
-                isOpen={showBulkImportModal}
+                isOpen={canCreateProducts && showBulkImportModal}
                 onClose={() => setShowBulkImportModal(false)}
                 onImportSuccess={fetchProducts}
                 defaultPoReference={activeInwardPo || undefined}

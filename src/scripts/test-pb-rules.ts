@@ -218,6 +218,84 @@ async function main(): Promise<void> {
         else await test(name, run);
     }
 
+    await test('catalog mutations require the matching inventory grant in the same tenant', async () => {
+        const users = await Promise.all(['custom', 'viewer'].map((persona) =>
+            ensureUser(PERSONAS[persona].email, A)));
+        const catalogRole = pbId((await create('roles', {
+            name: `Catalog creator ${runTag}`,
+            account_email: A,
+            permissions: { inventory: ['create'], products: ['update', 'delete'] },
+        })).data.id);
+        const catalogLink = pbId((await create('user_roles', {
+            user: users[0], role: catalogRole, account_email: A,
+        })).data.id);
+        const foreignRole = pbId((await create('roles', {
+            name: `Foreign catalog writer ${runTag}`,
+            account_email: B,
+            permissions: { inventory: ['create', 'update', 'delete'] },
+        })).data.id);
+        const foreignLink = pbId((await create('user_roles', {
+            user: users[1], role: foreignRole, account_email: A,
+        })).data.id);
+        try {
+            const actions = ['create', 'update', 'delete'] as const;
+            const expected = {
+                owner: actions,
+                admin: actions,
+                custom: ['create'],
+                viewer: [],
+                norole: [],
+                adminB: [],
+                anonymous: [],
+            } as const;
+            for (const collection of ['products', 'categories']) {
+                for (const [persona, permissions] of Object.entries(expected)) {
+                    const token = tokens[persona];
+                    const created = await create(collection, await minimalRecord(collection, A), token ?? '');
+                    const id = pbId((await create(collection, await minimalRecord(collection, A))).data.id);
+                    const updated = await api(recordPath(collection, id), { method: 'PATCH', token, body: { name: `Edited ${persona}` } });
+                    const deleted = await api(recordPath(collection, id), { method: 'DELETE', token });
+                    await remove(collection, id);
+                    if (ok(created)) await remove(collection, pbId(created.data.id));
+                    [created, updated, deleted].forEach((reply, index) => {
+                        const action = actions[index];
+                        assert.equal(ok(reply), (permissions as readonly string[]).includes(action),
+                            `${collection}: ${persona} ${action} returned ${reply.status}`);
+                    });
+                }
+
+                const { account_email: _owner, ...unstamped } = await minimalRecord(collection, A);
+                assert.equal(ok(await create(collection, unstamped, tokens.custom)), false, 'missing owner');
+                const id = pbId((await create(collection, await minimalRecord(collection, A))).data.id);
+                const reassigned = await api(recordPath(collection, id), {
+                    method: 'PATCH', token: tokens.admin, body: { account_email: B },
+                });
+                await remove(collection, id);
+                assert.equal(ok(reassigned), false, 'owner must remain immutable');
+            }
+
+            const changed = await api(recordPath('roles', catalogRole), {
+                method: 'PATCH', token: superuser, body: { permissions: { inventory: ['update', 'delete'] } },
+            });
+            assert.ok(ok(changed), 'role edit succeeds');
+            assert.equal(ok(await create('products', await minimalRecord('products', A), tokens.custom)), false,
+                'an existing session loses a revoked grant');
+            const id = pbId((await create('products', await minimalRecord('products', A))).data.id);
+            const updated = await api(recordPath('products', id), {
+                method: 'PATCH', token: tokens.custom, body: { is_active: true },
+            });
+            const deleted = await api(recordPath('products', id), { method: 'DELETE', token: tokens.custom });
+            await remove('products', id);
+            assert.ok(ok(updated), 'an existing session gains update');
+            assert.ok(ok(deleted), 'an existing session gains delete');
+        } finally {
+            await remove('user_roles', catalogLink);
+            await remove('user_roles', foreignLink);
+            await remove('roles', catalogRole);
+            await remove('roles', foreignRole);
+        }
+    });
+
     // activity_logs are claim markers that staff delete, so only update/delete are restricted.
     await test('activity_logs: any tenant member creates, only writers update and delete', async () => {
         for (const persona of [...WRITERS, ...NON_WRITERS]) {
