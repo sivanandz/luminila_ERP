@@ -128,6 +128,15 @@ async function main(): Promise<void> {
     for (const name of [...SYSTEM_ROLES, 'Custom Clerk']) {
         roleId[name] = await ensureRole(name, name === 'Custom Clerk' ? A : '');
     }
+    for (const [name, permissions] of Object.entries({
+        Manager: { settings: ['read'], products: ['create'] },
+        'Custom Clerk': { settings: ['read', 'update'] },
+    })) {
+        const reply = await api(recordPath('roles', roleId[name]), {
+            method: 'PATCH', token: superuser, body: { permissions },
+        });
+        assert.equal(reply.status, 200, `could not set ${name} test permissions`);
+    }
 
     const tokens: Record<string, string> = {};
     for (const [persona, info] of Object.entries(PERSONAS)) {
@@ -182,6 +191,37 @@ async function main(): Promise<void> {
     }
 
     console.log('pb-rules');
+    for (const collection of ['categories', 'product_attributes', 'inventory_locations']) {
+        await test(`${collection}: mutations require both tenant ownership and a write grant`, async () => {
+            for (const persona of ['admin', 'custom', 'manager', 'viewer', 'norole', 'adminB']) {
+                const token = tokens[persona];
+                const settings = ['admin', 'custom'].includes(persona);
+                const mayCreate = settings || (collection === 'categories' && persona === 'manager');
+                const body = { ...(await minimalRecord(collection, A)), name: `Metadata ${runTag}` };
+                const created = await create(collection, body, token);
+                if (ok(created)) await remove(collection, pbId(created.data.id));
+                assert.equal(ok(created), mayCreate, `${persona}: create returned ${created.status}`);
+
+                const seed = await create(collection, body);
+                assert.equal(seed.status, 200, `could not seed ${collection}`);
+                const id = pbId(seed.data.id);
+                const path = recordPath(collection, id);
+                try {
+                    if (persona === 'viewer') {
+                        assert.equal((await api(path, { token })).status, 200, 'Viewer lost read access');
+                    }
+                    const changeOwner = await api(path, { method: 'PATCH', token, body: { account_email: B } });
+                    assert.equal(changeOwner.status, 404, `${persona}: changed ownership`);
+                    const updated = await api(path, { method: 'PATCH', token, body: { name: 'Renamed' } });
+                    assert.equal(ok(updated), settings, `${persona}: update returned ${updated.status}`);
+                    const deleted = await api(path, { method: 'DELETE', token });
+                    assert.equal(ok(deleted), settings, `${persona}: delete returned ${deleted.status}`);
+                } finally {
+                    await remove(collection, id);
+                }
+            }
+        });
+    }
     const snapshot = process.env.PB_RULES_SNAPSHOT === '1';
     const matrix: Record<string, Record<string, string>> = {};
 
