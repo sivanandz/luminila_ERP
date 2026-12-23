@@ -5,7 +5,7 @@
  * 2. Falls back to native Android intent: `whatsapp://send` / `wa.me/` for 1-tap dispatch
  */
 
-import { getWppConnectSecret } from "@/lib/whatsapp";
+import { fetchWhatsAppMessage, getWppConnectSecret } from "@/lib/whatsapp";
 
 /** Resolve the sidecar bearer token (empty string when none is configured). */
 function resolveSidecarToken(): string {
@@ -69,8 +69,8 @@ export class MobileWhatsApp {
      * Tries remote WPPConnect first, falls back to native Android Intent
      *
      * The sidecar only exposes `/api/:session/<verb>`, so the session id must be
-     * part of the path, and `/api` is guarded by `requireSidecarAuth`, so the
-     * bearer token must be attached.
+     * part of the path. The shared WhatsApp client supplies the bearer token
+     * and requests send authorization from the ERP.
      */
     static async sendReceipt(
         data: WhatsAppOrderMessageData,
@@ -84,27 +84,23 @@ export class MobileWhatsApp {
 
         const messageText = this.formatInvoiceMessage(data);
 
-        // Resolve the sidecar token the same way the main service layer does:
-        // desktop shell injects it at runtime, operators may store one, and a
-        // dev-only build value keeps `npm run dev` usable.
         const token = resolveSidecarToken();
 
         // 1. Try remote WPPConnect sidecar if URL is configured
         if (wppServerUrl && token) {
             try {
-                const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-                headers.Authorization = `Bearer ${token}`;
-                const response = await fetch(
-                    `${wppServerUrl.replace(/\/+$/, '')}/api/${encodeURIComponent(sessionId)}/send-message`,
+                const response = await fetchWhatsAppMessage(
+                    sessionId,
+                    "send-message",
                     {
-                        method: 'POST',
-                        headers,
+                        headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             phone: targetPhone,
                             message: messageText,
                         }),
                         signal: AbortSignal.timeout(3000), // 3s timeout
-                    }
+                    },
+                    wppServerUrl
                 );
 
                 if (response.ok) {

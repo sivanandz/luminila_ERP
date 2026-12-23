@@ -79,6 +79,7 @@ fn spawn_next_server(app: &tauri::AppHandle) -> Result<Child, String> {
         .arg(&entry)
         .env("PORT", NEXT_SERVER_PORT.to_string())
         .env("HOSTNAME", "127.0.0.1")
+        .env("WPPCONNECT_SECRET", sidecar_token())
         .env("WPP_CATALOG_GRANT_KEY", catalog_grant_key())
         .stdin(Stdio::null())
         .stdout(Stdio::null())

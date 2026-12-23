@@ -14,6 +14,7 @@ const path = require('path');
 const net = require('net');
 const dns = require('dns').promises;
 const { execSync } = require('child_process');
+const { MESSAGE_ACTIONS, verifyMessageGrant } = require('./message-authorization');
 const { catalogGrantKey, verifyCatalogGrant } = require('./catalog-authorization');
 
 // Configuration
@@ -230,7 +231,7 @@ app.use((req, res, next) => {
 app.use(cors({
     origin: corsOrigin,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Api-Key', 'X-WPP-Catalog-Grant'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Api-Key', 'X-WPP-Catalog-Grant', 'X-WPP-Message-Grant'],
     // Auth is the Authorization/x-api-key header, never a cookie, so credentialed
     // CORS is not needed and only widens what a local page can do (SIDE-8).
     credentials: false
@@ -262,6 +263,25 @@ app.use('/api', (req, res, next) => {
 });
 
 app.use('/api', requireSidecarAuth);
+
+// Register the guard on the same Express paths as the send handlers, before
+// parsing their bodies. The shared browser token alone cannot send anything.
+for (const action of MESSAGE_ACTIONS) {
+    app.post(`/api/:session/${action}`, async (req, res, next) => {
+        if (!CATALOG_GRANT_KEY) {
+            return res.status(503).json({ success: false, error: 'WhatsApp send authorization is not configured' });
+        }
+        try {
+            if (await verifyMessageGrant(CATALOG_GRANT_KEY, req.params.session, action, req.get('X-WPP-Message-Grant'))) {
+                return next();
+            }
+        } catch {
+            return res.status(503).json({ success: false, error: 'WhatsApp send authorization unavailable' });
+        }
+        return res.status(403).json({ success: false, error: 'WhatsApp send authorization denied' });
+    });
+}
+
 
 // Session names become filesystem paths (token dirs are rm -rf'd on reset) - restrict strictly
 const SESSION_NAME = /^[A-Za-z0-9_-]{1,64}$/;

@@ -742,14 +742,16 @@ function OrderDetailContent() {
                         </div>
 
                         {/* VIP WhatsApp Order Milestones (Option B) */}
-                        <OrderMilestoneBar
-                            orderId={order.id}
-                            orderNumber={order.order_number || order.id}
-                            customerName={order.customer_name || 'Valued Customer'}
-                            customerPhone={order.customer_phone}
-                            initialStatus={order.status}
-                            onMilestoneDispatched={fetchOrder}
-                        />
+                        {canUpdateOrder && (
+                            <OrderMilestoneBar
+                                orderId={order.id}
+                                orderNumber={order.order_number || order.id}
+                                customerName={order.customer_name || 'Valued Customer'}
+                                customerPhone={order.customer_phone}
+                                initialStatus={order.status}
+                                onMilestoneDispatched={fetchOrder}
+                            />
+                        )}
 
                     </div>
                 </div>

@@ -8,7 +8,7 @@
  *  3. Shipped (with courier partner name, AWB tracking number, and live tracking link)
  */
 
-import { whatsappManager } from './whatsapp';
+import { fetchWhatsAppMessage, whatsappManager } from './whatsapp';
 import { accountScopeEmail, pb } from './pocketbase';
 
 export type OrderMilestoneType =
@@ -140,17 +140,29 @@ export async function dispatchOrderMilestoneWhatsApp(
 
         const message = formatMilestoneWhatsAppMessage(payload);
 
-        let sent = false;
-        if (payload.photoUrl) {
-            sent = await whatsappManager.sendFile(
-                phone,
-                payload.photoUrl,
-                `${payload.orderNumber}_${payload.milestone}.jpg`,
-                message
-            );
-        } else {
-            sent = await whatsappManager.sendMessage(phone, message);
+        const hasPhoto = !!payload.photoUrl;
+        const response = await fetchWhatsAppMessage(
+            whatsappManager.getSessionIdSafe(),
+            hasPhoto ? 'send-file' : 'send-message',
+            {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(hasPhoto ? {
+                    phone,
+                    base64: payload.photoUrl,
+                    filename: `${payload.orderNumber}_${payload.milestone}.jpg`,
+                    caption: message,
+                } : {
+                    phone: phone.includes('@') ? phone : phone.replace(/\D/g, ''),
+                    message,
+                    isGroup: phone.includes('@g.us'),
+                }),
+            }
+        );
+        if (response.status === 401 || response.status === 403) {
+            const result = await response.json().catch(() => null);
+            return { success: false, error: result?.error || 'WhatsApp send authorization denied' };
         }
+        const sent = response.ok && (!hasPhoto || (await response.json()).success === true);
 
         // Ledger milestone dispatch in PocketBase activity if orderId exists
         try {

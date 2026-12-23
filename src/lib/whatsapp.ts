@@ -6,6 +6,7 @@
  * It provides REST API for WhatsApp Web automation.
  */
 
+import { issueMessageGrant, messageGrantKey } from "../../wppconnect-sidecar/message-authorization";
 import SHA256 from "crypto-js/sha256";
 import { pb, getTenantStorageKey, accountScopeEmail } from "./pocketbase";
 import { isSingleAccountMode } from "./deployment-mode";
@@ -112,6 +113,48 @@ const fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Resp
     }
     return _nativeFetch(input, init);
 };
+
+/**
+ * Ask the ERP to authorize browser sends. Server notification jobs sign their
+ * own grants using the same private key, without an operator session.
+ */
+export async function fetchWhatsAppMessage(
+    session: string,
+    action: string,
+    init: RequestInit,
+    baseUrl = getWhatsAppUrl()
+): Promise<Response> {
+    let grant: string;
+    const headers = new Headers(init.headers);
+    if (typeof window === "undefined") {
+        const key = messageGrantKey(process.env.WPP_CATALOG_GRANT_KEY, process.env.WPPCONNECT_SECRET);
+        if (!key) {
+            return Response.json({ success: false, error: "WhatsApp send authorization is not configured" }, { status: 503 });
+        }
+        grant = await issueMessageGrant(key, session, action);
+    } else {
+        const token = pb.authStore.token;
+        if (!token) {
+            return Response.json({ success: false, error: "Sign in to send WhatsApp messages" }, { status: 401 });
+        }
+        const authorization = await _nativeFetch("/api/whatsapp/message-authorization", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ session, action, accountEmail: accountScopeEmail() }),
+            signal: init.signal,
+            redirect: "error",
+        });
+        if (!authorization.ok) return authorization;
+        ({ grant } = await authorization.json());
+    }
+
+    const sidecarSecret = readSidecarSecret();
+    if (sidecarSecret) headers.set("Authorization", `Bearer ${sidecarSecret}`);
+    headers.set("X-WPP-Message-Grant", grant);
+    return _nativeFetch(`${baseUrl.replace(/\/+$/, "")}/api/${encodeURIComponent(session)}/${encodeURIComponent(action)}`, {
+        ...init, method: "POST", headers, redirect: "error",
+    });
+}
 
 /**
  * Get active WhatsApp Sidecar URL
@@ -467,7 +510,7 @@ export async function sendImage(
             ? { phone: chatId, imageUrl: base64OrUrl, filename: filename || "image.jpg", caption: caption || "" }
             : { phone: chatId, base64: base64OrUrl, filename: filename || "image.jpg", caption: caption || "" };
 
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/send-image`, {
+        const response = await fetchWhatsAppMessage(sessionId, "send-image", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
@@ -488,7 +531,7 @@ export async function sendStatusText(
     options?: { backgroundColor?: string; font?: number }
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/send-text-storie`, {
+        const response = await fetchWhatsAppMessage(sessionId, "send-text-storie", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -518,7 +561,7 @@ export async function sendStatusImage(
             ? { imageUrl: base64OrUrl, caption: caption || "" }
             : { base64: base64OrUrl, caption: caption || "" };
 
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/send-image-storie`, {
+        const response = await fetchWhatsAppMessage(sessionId, "send-image-storie", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
@@ -541,7 +584,7 @@ export async function sendFile(
     caption?: string
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/send-file`, {
+        const response = await fetchWhatsAppMessage(sessionId, "send-file", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -575,7 +618,7 @@ export async function sendAudio(
 ): Promise<boolean> {
     try {
         const filename = options?.filename || (options?.ptt ? "voice.oga" : "audio.mp3");
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/send-audio`, {
+        const response = await fetchWhatsAppMessage(sessionId, "send-audio", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -604,7 +647,7 @@ export async function sendVideo(
     caption?: string
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/send-video`, {
+        const response = await fetchWhatsAppMessage(sessionId, "send-video", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -669,7 +712,7 @@ export async function replyToMessage(
     replyToMessageId: string
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/reply-message`, {
+        const response = await fetchWhatsAppMessage(sessionId, "reply-message", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -694,7 +737,7 @@ export async function forwardMessage(
     toChatId: string
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/forward-message`, {
+        const response = await fetchWhatsAppMessage(sessionId, "forward-message", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -911,7 +954,7 @@ export async function sendReaction(
     emoji: string
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/react-message`, {
+        const response = await fetchWhatsAppMessage(sessionId, "react-message", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ messageId, reaction: emoji || "" })
@@ -1689,7 +1732,7 @@ export async function sendCatalogOrder(
     options?: { orderText?: string }
 ): Promise<boolean> {
     try {
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/send-order`, {
+        const response = await fetchWhatsAppMessage(sessionId, "send-order", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ phone, items, options })
@@ -2192,7 +2235,7 @@ export async function sendMessageDetailed(
             ? phone
             : phone.replace(/\D/g, "");
 
-        const response = await fetch(`${WPPCONNECT_URL}/api/${sessionId}/send-message`, {
+        const response = await fetchWhatsAppMessage(sessionId, "send-message", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
