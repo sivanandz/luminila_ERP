@@ -80,6 +80,8 @@ const WRITER_COLLECTIONS = [
     'sales', 'sale_items', 'invoices', 'invoice_items', 'invoice_payments', 'discounts',
     'cash_register_shifts', 'cash_drawer_operations', 'delivery_challans', 'shipments',
     'order_packing', 'payment_links', 'stock_movements', 'product_variants',
+    // 1795800000: a Viewer could approve/cancel returns and rewrite bank balances.
+    'credit_notes', 'credit_note_items', 'bank_accounts', 'bank_transactions',
 ];
 const WRITERS = ['owner', 'admin', 'manager', 'staff', 'custom'];
 const NON_WRITERS = ['viewer', 'norole', 'adminB'];
