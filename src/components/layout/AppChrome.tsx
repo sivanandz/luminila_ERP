@@ -16,7 +16,7 @@ import { Sidebar, MobileBottomNav } from "@/components/layout";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { WhatsAppEventSyncProvider } from "@/components/whatsapp/WhatsAppEventSyncProvider";
 import { WhatsAppDrawer } from "@/components/whatsapp/WhatsAppDrawer";
-import { OfflineSync } from "@/components/system/OfflineSync";
+import { OfflineStatus } from "@/components/system/OfflineStatus";
 import { isPublicAppPath } from "@/lib/public-surfaces";
 
 export function AppChrome({ children }: { children: React.ReactNode }) {
@@ -41,7 +41,7 @@ export function AppChrome({ children }: { children: React.ReactNode }) {
     return (
         <>
             <WhatsAppEventSyncProvider />
-            <OfflineSync />
+            <OfflineStatus />
             <Sidebar />
             <main className="app-main flex-1 flex flex-col h-full min-w-0 overflow-hidden relative">
                 <ErrorBoundary>{children}</ErrorBoundary>
