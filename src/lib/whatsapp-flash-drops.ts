@@ -22,7 +22,6 @@
 
 import { pb, getCurrentTenantEmail, sanitizeFilter } from './pocketbase';
 import { whatsappManager } from './whatsapp';
-import { pbBound } from './analytics-v2/range';
 import { isSingleAccountMode } from './deployment-mode';
 
 export const RESERVATION_HOLD_MINUTES = 10;
@@ -205,34 +204,6 @@ function belongsToTenant(record: { account_email?: string }, tenantEmail: string
     return stored === tenantEmail || (!stored && isSingleAccountMode());
 }
 
-/**
- * Mark active holds whose 10 minutes elapsed as expired so the admin lists and
- * the availability maths agree with the server. Best effort: availability is
- * always recomputed from `expires_at`, so a failed write never oversells.
- */
-export async function expireStaleReservations(dropId?: string): Promise<number> {
-    const tenant = currentTenantEmail();
-    if (!tenant) return 0;
-    const nowIso = new Date().toISOString();
-    try {
-        const stale = await pb.collection(FLASH_RESERVATION_COLLECTION).getFullList({
-            filter: withTenantFilter(
-                `status = "active" && expires_at <= "${sanitizeFilter(pbBound(nowIso))}"${dropId ? ` && drop = "${sanitizeFilter(dropId)}"` : ''}`,
-                tenant
-            ),
-            fields: 'id',
-        });
-        await Promise.all(
-            stale.map((row) =>
-                pb.collection(FLASH_RESERVATION_COLLECTION).update(row.id, { status: 'expired' }).catch(() => {})
-            )
-        );
-        return stale.length;
-    } catch {
-        return 0;
-    }
-}
-
 async function loadReservations(dropId: string, tenant: string): Promise<FlashDropReservation[]> {
     try {
         const records = await pb.collection(FLASH_RESERVATION_COLLECTION).getFullList({
@@ -301,7 +272,6 @@ export async function listFlashDrops(): Promise<FlashDropCampaign[]> {
     if (!tenant) return [];
 
     try {
-        await expireStaleReservations();
         const records = await pb.collection(FLASH_DROP_COLLECTION).getFullList({
             filter: withTenantFilter(undefined, tenant),
             sort: '-created',
@@ -357,7 +327,6 @@ export async function getFlashDrop(dropId: string, accountEmail?: string): Promi
             // that store instead of reporting the drop as missing.
             return fetchPublicDrop(dropId, accountEmail || record.account_email);
         }
-        await expireStaleReservations(dropId);
         const reservations = await loadReservations(dropId, tenant);
         return cleanExpiredReservations([mapDrop(record, reservations)]).drops[0] || null;
     } catch {
@@ -527,26 +496,6 @@ export function getReservationCountdown(expiresAt: string): { isExpired: boolean
         remainingSeconds,
         formatted: `${mins}:${secs}`,
     };
-}
-
-/**
- * Complete a reservation on a server-verified payment (operator/back-office).
- * The public confirmation path does the same write inside the route, so this is
- * only needed when a payment is reconciled manually.
- */
-export async function completeFlashDropReservation(reservationId: string, orderId: string): Promise<boolean> {
-    const tenant = currentTenantEmail();
-    try {
-        const record = await pb.collection(FLASH_RESERVATION_COLLECTION).getOne(reservationId);
-        if (!belongsToTenant(record as { account_email?: string }, tenant)) return false;
-        await pb.collection(FLASH_RESERVATION_COLLECTION).update(reservationId, {
-            status: 'completed',
-            order: orderId,
-        });
-        return true;
-    } catch {
-        return false;
-    }
 }
 
 /**
