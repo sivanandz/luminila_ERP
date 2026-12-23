@@ -70,6 +70,7 @@ import {
 import { escapeHtml } from "@/lib/utils";
 import { getTenantStorageKey } from "@/lib/pocketbase";
 import { useAuth } from "@/contexts/AuthContext";
+import { usePermissions } from "@/hooks/usePermissions";
 import {
     InvoiceTemplateRenderer,
     type InvoiceTemplateType,
@@ -79,6 +80,8 @@ function InvoiceDetailContent() {
     const searchParams = useSearchParams();
     const router = useRouter();
     const { user } = useAuth();
+    const { canUpdate, loading: permissionsLoading } = usePermissions();
+    const canUpdateEwb = !permissionsLoading && canUpdate("invoices");
     const id = searchParams.get("id");
     const autoPrint = searchParams.get("print") === "true";
 
@@ -289,7 +292,7 @@ function InvoiceDetailContent() {
     };
 
     const handleDirectNicEwb = async () => {
-        if (!invoice?.id) return;
+        if (!canUpdateEwb || !invoice?.id) return;
         setEwbBusy(true);
         try {
             const res = await generateEwayBillFromInvoice(invoice.id, {
@@ -307,7 +310,7 @@ function InvoiceDetailContent() {
     };
 
     const handleRecordManualEwb = async () => {
-        if (!invoice?.id) return;
+        if (!canUpdateEwb || !invoice?.id) return;
         if (!manualEwbNo.trim()) {
             toast.error("Enter the 12-digit E-Way Bill number");
             return;
@@ -332,7 +335,7 @@ function InvoiceDetailContent() {
     };
 
     const handleUpdatePartBVehicle = async () => {
-        if (!invoice?.id || !invoice.eway_bill_no) return;
+        if (!canUpdateEwb || !invoice?.id || !invoice.eway_bill_no) return;
         if (!ewbVehicleNo.trim()) {
             toast.error("Enter the new vehicle registration number");
             return;
@@ -365,7 +368,7 @@ function InvoiceDetailContent() {
     };
 
     const handleCancelEwb = async () => {
-        if (!invoice?.id || !invoice.eway_bill_no) return;
+        if (!canUpdateEwb || !invoice?.id || !invoice.eway_bill_no) return;
         setEwbBusy(true);
         try {
             const ok = await cancelInvoiceEwayBill(invoice.id, invoice.eway_bill_no, ewbCancelReason);
@@ -1064,7 +1067,7 @@ function InvoiceDetailContent() {
                                 <Button
                                     type="button"
                                     size="sm"
-                                    disabled={ewbBusy}
+                                    disabled={ewbBusy || !canUpdateEwb}
                                     onClick={() => void handleDirectNicEwb()}
                                     className="text-xs"
                                 >
@@ -1129,7 +1132,7 @@ function InvoiceDetailContent() {
                                 type="button"
                                 size="sm"
                                 variant="secondary"
-                                disabled={ewbBusy}
+                                disabled={ewbBusy || !canUpdateEwb}
                                 onClick={() => void handleRecordManualEwb()}
                                 className="text-xs"
                             >
@@ -1154,7 +1157,7 @@ function InvoiceDetailContent() {
                                         type="button"
                                         size="sm"
                                         variant="outline"
-                                        disabled={ewbBusy}
+                                        disabled={ewbBusy || !canUpdateEwb}
                                         onClick={() => void handleUpdatePartBVehicle()}
                                         className="h-8 text-xs"
                                     >
@@ -1180,7 +1183,7 @@ function InvoiceDetailContent() {
                                         type="button"
                                         size="sm"
                                         variant="destructive"
-                                        disabled={ewbBusy}
+                                        disabled={ewbBusy || !canUpdateEwb}
                                         onClick={() => void handleCancelEwb()}
                                         className="h-8 text-xs"
                                     >

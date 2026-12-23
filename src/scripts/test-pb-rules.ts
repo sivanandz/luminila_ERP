@@ -133,7 +133,7 @@ async function main(): Promise<void> {
         roleId[name] = await ensureRole(name, name === 'Custom Clerk' ? A : '');
     }
     for (const [name, permissions] of Object.entries({
-        Manager: { settings: ['read'], products: ['create'] },
+        Manager: { settings: ['read'], products: ['create'], invoices: ['read', 'update'] },
         'Custom Clerk': { settings: ['read', 'update'] },
     })) {
         const reply = await api(recordPath('roles', roleId[name]), {
@@ -294,6 +294,44 @@ async function main(): Promise<void> {
         if (snapshot) await run();
         else await test(name, run);
     }
+
+    await test('invoice transport changes require an invoice update grant for the tenant', async () => {
+        const path = recordPath('invoices', pbId((await create('invoices', {
+            ...await minimalRecord('invoices', A), eway_bill_no: '111111111111', eway_bill_status: 'generated',
+        })).data.id));
+        const patch = (persona: string, body: Record<string, unknown>) =>
+            api(path, { method: 'PATCH', token: tokens[persona], body });
+        const transport = {
+            eway_bill_no: '222222222222', eway_bill_date: '2026-01-01T00:00:00Z',
+            eway_bill_valid_until: '2026-01-02T00:00:00Z', eway_bill_status: 'cancelled',
+            vehicle_number: 'TEST1000', notes: '[Transporter ID: TEST]',
+        };
+        for (const [field, value] of Object.entries(transport)) {
+            assert.equal((await patch('staff', { [field]: value })).status, 403, field);
+        }
+        assert.equal((await patch('custom', transport)).status, 403);
+        assert.equal((await patch('adminB', transport)).status, 404);
+        assert.equal((await api(path, su)).data.eway_bill_no, '111111111111');
+        assert.equal((await patch('staff', { paid_amount: 1 })).data.paid_amount, 1);
+        assert.equal((await patch('manager', transport)).data.eway_bill_no, transport.eway_bill_no);
+        assert.equal((await patch('admin', { eway_bill_status: 'generated' })).data.eway_bill_status, 'generated');
+
+        const setCustomPermissions = async (invoices: string[] | string) => {
+            const reply = await api(recordPath('roles', roleId['Custom Clerk']), {
+                method: 'PATCH', token: superuser, body: { permissions: { settings: ['read', 'update'], invoices } },
+            });
+            assert.equal(reply.status, 200);
+        };
+        try {
+            await setCustomPermissions(['update']);
+            assert.equal((await patch('custom', { eway_bill_no: '333333333333' })).data.eway_bill_no, '333333333333');
+            await setCustomPermissions('update');
+            assert.equal((await patch('custom', { eway_bill_no: '444444444444' })).status, 403);
+        } finally {
+            await setCustomPermissions([]);
+            await api(path, { method: 'DELETE', token: superuser });
+        }
+    });
 
     await test('loyalty balances and ledger writes require customer update authority', async () => {
         const customer = pbId((await create('customers', await minimalRecord('customers', A))).data.id);

@@ -13,6 +13,7 @@ import { isValidGstin as isValidGstinChecksum } from './gstin';
 import { canActOnTenant, getCurrentTenantEmail, pb, sanitizeFilter } from './pocketbase';
 import { getStoreSettings, type Invoice, type InvoiceItem } from './invoice';
 import { getEwayBillConfig as loadEwayBillCredentials } from './eway-bill-settings';
+import { getCurrentUserPermissions, isAdmin } from './rbac';
 import CryptoJS from 'crypto-js';
 
 // ============================================
@@ -630,10 +631,19 @@ export interface EwayGenerationOptions {
     transDistanceKm?: number;
 }
 
+async function requireInvoiceUpdatePermission(): Promise<void> {
+    const userId = pb.authStore.model?.id;
+    if (userId && (await isAdmin(userId) || (await getCurrentUserPermissions()).invoices?.includes('update'))) {
+        return;
+    }
+    throw new Error('Invoice update permission is required.');
+}
+
 export async function generateEwayBillFromInvoice(
     invoiceId: string,
     options: EwayGenerationOptions = {}
 ): Promise<EwayBillResponse> {
+    await requireInvoiceUpdatePermission();
     // Fetch invoice with items. Ownership is verified before anything is read
     // further: the service client may run as superuser, so an unscoped id would
     // expose another tenant's invoice and buyer PII (INV-6).
@@ -748,7 +758,7 @@ export async function generateEwayBillFromInvoice(
 
 /**
  * Record an E-Way Bill number obtained manually from the NIC ewaybillgst.gov.in portal
- * after verifying tenant ownership on the invoice record.
+ * after checking invoice update permission and tenant ownership.
  */
 export async function recordManualEwayBill(
     invoiceId: string,
@@ -757,6 +767,7 @@ export async function recordManualEwayBill(
     vehicleNo?: string,
     transporterId?: string
 ): Promise<void> {
+    await requireInvoiceUpdatePermission();
     const cleanEwb = (ewayBillNo || '').trim();
     if (!cleanEwb) {
         throw new Error('E-Way Bill number is required');
@@ -791,6 +802,7 @@ export async function cancelInvoiceEwayBill(
     ewbNo: string,
     cancelReason: 1 | 2 | 3 | 4 = 4
 ): Promise<boolean> {
+    await requireInvoiceUpdatePermission();
     const invoice = await pb.collection('invoices').getOne<Invoice & { account_email?: string }>(invoiceId);
     if (!canActOnTenant(invoice.account_email)) {
         throw new Error('Cannot cancel E-Way Bill: invoice not found for this account.');
