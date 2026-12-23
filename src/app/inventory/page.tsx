@@ -219,7 +219,7 @@ function InventoryContent() {
     // PG-19: destructive handlers re-check the permission; hiding the button is
     // not a security boundary.
     const { hasPermission, isAdmin } = usePermissions();
-    const canDeleteProducts = () => isAdmin || hasPermission("inventory", "delete");
+    const canDeleteProducts = () => isAdmin || hasPermission("products", "delete");
     const [activeInwardPo, setActiveInwardPo] = useState<string>("");
 
     useEffect(() => {
