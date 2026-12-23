@@ -466,12 +466,13 @@ export async function updateFlashDropCampaign(
  *
  * The server owns the hold: the route expires stale rows, counts live holds and
  * creates the reservation under the tenant. The client only transports the
- * phone/variant and never chooses a price or a stock quantity.
+ * verified buyer session, phone and variant.
  */
 export async function reserveFlashDropStock(
     dropId: string,
     variantId: string,
     customerPhone: string,
+    customerToken: string,
     customerName?: string,
     accountEmail?: string
 ): Promise<{ success: boolean; reservation?: FlashDropReservation; error?: string }> {
@@ -484,7 +485,7 @@ export async function reserveFlashDropStock(
     try {
         const res = await fetch('/api/storefront/flash-drop', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
             body: JSON.stringify({
                 action: 'reserve',
                 dropId,

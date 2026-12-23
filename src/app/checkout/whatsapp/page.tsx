@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
+import React, { useEffect, useMemo, useState, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import Image from "next/image";
 import {
@@ -56,10 +56,10 @@ interface FlashDropApiResponse {
     };
 }
 
-async function callFlashDropApi(payload: Record<string, unknown>): Promise<FlashDropApiResponse> {
+async function callFlashDropApi(payload: Record<string, unknown>, token: string): Promise<FlashDropApiResponse> {
     const res = await fetch("/api/storefront/flash-drop", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify(payload),
     });
     const data = (await res.json().catch(() => null)) as FlashDropApiResponse | null;
@@ -118,6 +118,10 @@ function ExpressCheckoutContent() {
         formatted: "10:00",
     });
     const [reserving, setReserving] = useState(false);
+    const [customerToken, setCustomerToken] = useState("");
+    const [sentCode, setSentCode] = useState(false);
+    const [otp, setOtp] = useState("");
+    const [verifying, setVerifying] = useState(false);
     const [processingPayment, setProcessingPayment] = useState(false);
     const [orderSuccess, setOrderSuccess] = useState<{ orderNumber: string; amount: number } | null>(null);
 
@@ -160,46 +164,57 @@ function ExpressCheckoutContent() {
         ? drop.availableStock[item.variantId]
         : undefined;
 
-    const hasAutoReservedRef = useRef(false);
+    const tenant = drop?.accountEmail || accountEmail || undefined;
 
-    // Reserve stock when customer enters their phone number. The server enforces
-    // the hold and the tenant; the browser only carries the phone and variant.
-    const handleReserveHold = useCallback(async (overridePhone?: string) => {
-        if (!drop || !item) return;
-        const targetPhone = (overridePhone || phone).trim().replace(/\D/g, "");
-        if (targetPhone.length < 10) {
-            toast.error("Please enter a valid 10-digit WhatsApp phone number to lock reservation");
-            return;
-        }
-
+    const handleReserveHold = async (token: string) => {
+        if (!drop || !item || !token) return;
         setReserving(true);
         try {
-            const res = await reserveFlashDropStock(
-                drop.id,
-                item.variantId,
-                targetPhone,
-                name,
-                drop.accountEmail || accountEmail || undefined
-            );
-            if (res.success && res.reservation) {
-                setReservation(res.reservation);
-                toast.success("🔒 1 piece held exclusively for you for 10 minutes!");
-            } else {
-                toast.error(res.error || "Could not reserve item");
+            const result = await reserveFlashDropStock(drop.id, item.variantId, phone, token, name, tenant);
+            if (!result.success || !result.reservation) {
+                toast.error(result.error || "Could not reserve item");
+                return;
             }
+            setCountdown(getReservationCountdown(result.reservation.expiresAt));
+            setReservation(result.reservation);
+            return result.reservation;
         } finally {
             setReserving(false);
         }
-    }, [drop, item, phone, name, accountEmail]);
+    };
 
-    // Auto-reserve if phone was pre-filled via WhatsApp URL
-    useEffect(() => {
-        if (hasAutoReservedRef.current) return;
-        if (drop && item && !reservation && initialPhone && initialPhone.replace(/\D/g, "").length >= 10) {
-            hasAutoReservedRef.current = true;
-            void handleReserveHold(initialPhone);
+    const handlePhoneVerification = async (verify: boolean) => {
+        const phone10 = phone.replace(/\D/g, "").slice(-10);
+        if (!/^[6-9]\d{9}$/.test(phone10)) {
+            toast.error("Enter a valid 10-digit Indian WhatsApp number.");
+            return;
         }
-    }, [drop, item, reservation, initialPhone, handleReserveHold]);
+        setVerifying(true);
+        try {
+            const response = await fetch(`/api/storefront/auth/${verify ? "verify-otp" : "send-otp"}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ accountEmail: tenant, phone: phone10, ...(verify ? { otp, name } : {}) }),
+            });
+            const result = await response.json();
+            if (!response.ok || !result.success || (verify && !result.token)) {
+                toast.error(result.error || "Could not verify your WhatsApp number.");
+                return;
+            }
+            if (verify) {
+                setCustomerToken(result.token);
+                setOtp("");
+                await handleReserveHold(result.token);
+            } else {
+                setSentCode(true);
+                toast.success("Verification code sent on WhatsApp.");
+            }
+        } catch {
+            toast.error("Could not reach the verification service. Please try again.");
+        } finally {
+            setVerifying(false);
+        }
+    };
 
     // Calculate pricing and UPI < 2000 surcharge discount
     const itemTotal = item ? item.dropPrice : 0;
@@ -223,7 +238,7 @@ function ExpressCheckoutContent() {
                 paymentId,
                 signature: payment.razorpay_signature || "",
                 phone: phone.replace(/\D/g, ""),
-            });
+            }, customerToken);
             if (res.success && res.settled) {
                 setOrderSuccess({
                     orderNumber: String(res.orderNumber || payIntent.orderNumber || ""),
@@ -259,27 +274,18 @@ function ExpressCheckoutContent() {
         }
         if (!item || !drop) return;
 
-        // Auto-reserve if not yet reserved
-        let currentReservation = reservation;
-        if (!currentReservation || countdown.isExpired) {
-            const res = await reserveFlashDropStock(
-                drop.id,
-                item.variantId,
-                phone,
-                name,
-                drop.accountEmail || accountEmail || undefined
-            );
-            if (!res.success || !res.reservation) {
-                toast.error(res.error || "Stock is no longer available.");
-                return;
-            }
-            currentReservation = res.reservation;
-            setReservation(res.reservation);
+        if (!customerToken) {
+            toast.error("Verify your WhatsApp number before paying.");
+            return;
         }
 
         setProcessingPayment(true);
         let gatewayOpened = false;
         try {
+            const currentReservation = reservation && !getReservationCountdown(reservation.expiresAt).isExpired
+                ? reservation
+                : await handleReserveHold(customerToken);
+            if (!currentReservation) return;
             const payIntent = await callFlashDropApi({
                 action: "pay-intent",
                 accountEmail: drop.accountEmail || accountEmail || undefined,
@@ -292,7 +298,7 @@ function ExpressCheckoutContent() {
                 city,
                 state: stateName,
                 pincode,
-            });
+            }, customerToken);
 
             if (payIntent.paid) {
                 setOrderSuccess({
@@ -429,7 +435,7 @@ function ExpressCheckoutContent() {
                         </div>
                     </div>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-semibold flex items-center gap-1">
-                        <Sparkles size={11} /> 1-Click Checkout
+                        <Sparkles size={11} /> WhatsApp Checkout
                     </span>
                 </div>
 
@@ -448,8 +454,8 @@ function ExpressCheckoutContent() {
                             </div>
                         </div>
                         <button
-                            onClick={() => handleReserveHold()}
-                            disabled={reserving}
+                            onClick={() => void handleReserveHold(customerToken)}
+                            disabled={reserving || verifying || processingPayment || !customerToken}
                             className="px-2.5 py-1 text-[11px] font-bold bg-rose-500 hover:bg-rose-400 text-white rounded-lg transition-colors shrink-0 disabled:opacity-50"
                         >
                             {reserving ? "Checking..." : "Renew Hold"}
@@ -470,7 +476,7 @@ function ExpressCheckoutContent() {
                                 <span className="text-[10px] text-slate-400">
                                     {reservation && !countdown.isExpired
                                         ? "Unpaid orders automatically release at 00:00"
-                                        : "Enter WhatsApp phone below to lock your piece for 10 mins"}
+                                        : "Verify your WhatsApp number below to start your hold"}
                                 </span>
                             </div>
                         </div>
@@ -517,7 +523,7 @@ function ExpressCheckoutContent() {
                         {availableStock !== undefined && (
                             <div className="flex items-center gap-2 flex-wrap">
                                 <span className={`text-[10px] font-semibold ${soldOut ? "text-rose-400" : "text-amber-400"}`}>
-                                    {soldOut ? "All units claimed" : `${availableStock} unit${availableStock === 1 ? "" : "s"} left in this drop`}
+                                    {soldOut ? "No unreserved units" : `${availableStock} unit${availableStock === 1 ? "" : "s"} left in this drop`}
                                 </span>
                                 <span className="inline-flex items-center gap-1 rounded bg-emerald-500/10 border border-emerald-500/30 px-1.5 py-0.5 text-[9px] font-medium text-emerald-300">
                                     <ShieldCheck size={10} />
@@ -554,14 +560,46 @@ function ExpressCheckoutContent() {
                                     maxLength={15}
                                     placeholder="9876543210"
                                     value={phone}
-                                    onChange={(e) => setPhone(e.target.value)}
-                                    onBlur={() => handleReserveHold()}
+                                    disabled={verifying || reserving || processingPayment}
+                                    onChange={(e) => {
+                                        setPhone(e.target.value);
+                                        setCustomerToken("");
+                                        setReservation(null);
+                                        setSentCode(false);
+                                        setOtp("");
+                                    }}
                                     className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-white font-mono focus:outline-none focus:border-amber-500"
                                 />
                                 {reserving && <Loader2 size={12} className="animate-spin absolute right-2 top-2.5 text-amber-400" />}
                             </div>
                         </div>
                     </div>
+
+                    {customerToken ? (
+                        <p className="text-xs text-emerald-300">WhatsApp number verified</p>
+                    ) : (
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <button type="button" disabled={verifying}
+                                onClick={() => void handlePhoneVerification(false)}
+                                className="rounded bg-slate-800 px-3 py-2 text-white disabled:opacity-50">
+                                {sentCode ? "Resend code" : "Send WhatsApp code"}
+                            </button>
+                            {sentCode && (
+                                <>
+                                    <input type="text" inputMode="numeric" autoComplete="one-time-code"
+                                        aria-label="WhatsApp verification code" placeholder="6-digit code"
+                                        value={otp} disabled={verifying}
+                                        onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                                        className="w-28 rounded border border-slate-800 bg-slate-950 px-2 py-2 text-white" />
+                                    <button type="button" disabled={verifying || otp.length !== 6}
+                                        onClick={() => void handlePhoneVerification(true)}
+                                        className="rounded bg-amber-500 px-3 py-2 text-slate-950 disabled:opacity-50">
+                                        Verify and reserve
+                                    </button>
+                                </>
+                            )}
+                        </div>
+                    )}
 
                     <div className="space-y-1 text-xs">
                         <label className="text-[10px] text-slate-400">Street Address / House No.</label>
@@ -643,15 +681,13 @@ function ExpressCheckoutContent() {
                 <div className="pt-2">
                     <button
                         onClick={handlePayNow}
-                        disabled={Boolean(processingPayment || reserving || soldOut || (reservation && countdown.isExpired))}
+                        disabled={Boolean(processingPayment || reserving || verifying || !customerToken)}
                         className="w-full py-3.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold rounded-xl shadow-lg transition-all flex items-center justify-center gap-2 disabled:opacity-50"
                     >
                         {processingPayment ? (
                             <Loader2 size={18} className="animate-spin" />
-                        ) : soldOut ? (
-                            <span>Sold Out — All Units Claimed</span>
-                        ) : reservation && countdown.isExpired ? (
-                            <span>Hold Expired — Tap Renew Hold Above</span>
+                        ) : !customerToken ? (
+                            <span>Verify WhatsApp Number to Pay</span>
                         ) : (
                             <>
                                 <span>
