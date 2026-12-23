@@ -18,14 +18,13 @@ import {
     type ChannelTaxLine,
 } from "@/lib/channel-orders";
 import {
-    applyChannelStock,
-    assertStockAvailable,
     InsufficientStockError,
     restoreChannelStockForReference,
     VariantMismatchError,
     VariantRequiredError,
     toStockDb,
 } from "@/lib/channel-stock";
+import { checkStorefrontStock } from "@/lib/storefront-stock";
 import { calculatePointsToEarn, earnPoints } from "@/lib/loyalty";
 import { getStateCode, validateGSTIN } from "@/lib/gst";
 import { getChannelPriceFromList } from "@/lib/pricing-rules";
@@ -200,7 +199,7 @@ async function confirmStorefrontPayment(
         );
     }
 
-    if (String(order.payment_status || "").toUpperCase() === "PAID") {
+    if (String(order.payment_status || "").toUpperCase() === "PAID" && order.status !== "draft" && order.status !== "cancelled") {
         return NextResponse.json(
             { success: true, orderId: order.id, txnId: order.order_number, settled: true, duplicate: true },
             { status: 200, headers: CORS_HEADERS }
@@ -471,6 +470,12 @@ export async function POST(req: Request) {
                             code: "PAYMENT_METHOD_CHANGED",
                             error: "This checkout was already submitted with a different payment method. Start a new checkout.",
                         },
+                        { status: 409, headers: CORS_HEADERS }
+                    );
+                }
+                if (existing.status === "draft" && body.paymentMethod !== "razorpay_online") {
+                    return NextResponse.json(
+                        { success: false, error: "This checkout is still being processed. Please try again." },
                         { status: 409, headers: CORS_HEADERS }
                     );
                 }
@@ -758,9 +763,7 @@ export async function POST(req: Request) {
             }));
             let productLevelProduct: string | null = null;
             try {
-                const availability = await assertStockAvailable(toStockDb(client), stockLines, {
-                    accountEmail: boundAdminEmail,
-                });
+                const availability = await checkStorefrontStock(client, stockLines, boundAdminEmail);
                 if (!availability.ok) {
                     return NextResponse.json(
                         { success: false, error: "Insufficient stock", shortages: availability.shortages },
@@ -887,8 +890,7 @@ export async function POST(req: Request) {
                 gstRegistered: storeTax.gstRegistered,
             });
 
-            // Online orders remain draft until Razorpay webhook confirms payment; COD/concierge orders are confirmed
-            const orderStatus = body.paymentMethod === "razorpay_online" ? "draft" : "confirmed";
+            // All website orders remain draft until their inventory debit succeeds.
             const paymentStatus = body.paymentMethod === "cod" ? "UNPAID" : "PENDING";
 
             const shippingAddressLine = [
@@ -932,7 +934,7 @@ export async function POST(req: Request) {
                     billing_address: billingAddressLineRaw || shippingAddressLine,
                     shipping_address: shippingAddressLine,
                     order_date: new Date().toISOString(),
-                    status: orderStatus,
+                    status: "draft",
                     subtotal: calculatedSubtotal,
                     discount_total: verifiedDiscount,
                     shipping_charges: shippingCharges,
@@ -987,6 +989,12 @@ export async function POST(req: Request) {
                     throw replayErr;
                 }
                 if (!raced) throw createErr;
+                if (raced.status === "draft" && body.paymentMethod !== "razorpay_online") {
+                    return NextResponse.json(
+                        { success: false, error: "This checkout is still being processed. Please try again." },
+                        { status: 409, headers: CORS_HEADERS }
+                    );
+                }
                 // SF-1: another request won the insert. Its lines, stock and
                 // coupon writes are either done or in flight; creating a second
                 // set of items here made the count check fail and CANCELLED the
@@ -1117,13 +1125,11 @@ export async function POST(req: Request) {
             consentWriteFailed = consentOutcomes.some((ok) => !ok);
 
             // Unified channel stock: COD/offline orders settle at intake; an online
-            // order deducts when its paid webhook confirms. The service's atomic
-            // decrement is the last-unit guard shared by POS, WhatsApp and web.
+            // order deducts when its paid webhook confirms. PocketBase checks the
+            // current website allocation in the same transaction as each order's debit.
             if (body.paymentMethod !== "razorpay_online") {
                 try {
-                    await applyChannelStock(toStockDb(client), stockLines, {
-                        accountEmail: boundAdminEmail,
-                        channel: "storefront",
+                    await checkStorefrontStock(client, stockLines, boundAdminEmail, {
                         referenceId: salesOrder.id,
                         notes: `Web checkout order ${txnId} [Domain: ${boundDomain}]`,
                     });

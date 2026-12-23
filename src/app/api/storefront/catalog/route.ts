@@ -97,6 +97,7 @@ export async function GET(req: NextRequest) {
                     'account_email = {:tenant} && (key = "product_gallery_angles" || key = "omnichannel_buffer_configs")',
                     { tenant: boundAdminEmail }
                 ),
+                sort: "id",
             })
             .catch(() => []);
 

@@ -2,6 +2,7 @@ import { pb, createTenantClient, sanitizeFilter } from '@/lib/pocketbase';
 import { fetchPaymentLinkStatus, getRazorpayConfig, verifyWebhookSignature } from '@/lib/razorpay';
 import { sendPaidOrderInvoice, sendLoyaltyMilestoneAlert } from '@/lib/whatsapp-notifications';
 import { applyChannelStock, toStockDb } from '@/lib/channel-stock';
+import { checkStorefrontStock } from '@/lib/storefront-stock';
 import { applyPurchaseAggregates, AGGREGATES_MARKER, aggregatesWereCounted } from '@/lib/channel-orders';
 import { generateInvoiceFromOrder } from '@/lib/orders';
 import { earnPoints, calculatePointsToEarn } from '@/lib/loyalty';
@@ -132,6 +133,7 @@ async function settleCapturedOrderInner(
 
     const existingOrder = (await pb.collection('sales_orders').getOne(orderId)) as unknown as {
         payment_status?: string;
+        capture_source?: string;
         customer?: string;
         order_number?: string;
         total?: number;
@@ -179,13 +181,15 @@ async function settleCapturedOrderInner(
         };
     }
 
-    const updatedOrder = await pb.collection('sales_orders').update(orderId, {
+    const websiteOrder = existingOrder.capture_source === 'storefront';
+    const paymentUpdate = {
         payment_status: 'PAID',
-        status: 'confirmed',
+        ...(!websiteOrder ? { status: 'confirmed' } : {}),
         ...(options.paymentId
             ? { gateway: 'razorpay', gateway_payment_id: options.paymentId }
             : {}),
-    });
+    };
+    const updatedOrder = await pb.collection('sales_orders').update(orderId, paymentUpdate);
 
     // Unified channel stock. Online orders settle here, but a chat/concierge
     // order already deducted at intake: the ledger for this reference is the
@@ -197,7 +201,7 @@ async function settleCapturedOrderInner(
         const existingMovements = await pb
             .collection('stock_movements')
             .getFullList({ filter: `reference_id = "${sanitizeFilter(orderId)}" && movement_type = "sale"` });
-        if (existingMovements.length === 0) {
+        if (websiteOrder || existingMovements.length === 0) {
             const lines = items
                 .filter((item) => item.product)
                 .map((item) => ({
@@ -205,7 +209,13 @@ async function settleCapturedOrderInner(
                     variantId: item.variant || undefined,
                     quantity: Number(item.quantity) || 1,
                 }));
-            if (lines.length > 0) {
+            if (websiteOrder) {
+                // Captured funds do not authorize using the merchant's reserve.
+                await checkStorefrontStock(pb, lines, existingOrder.account_email || options.tenantEmail || '', {
+                    referenceId: orderId,
+                    notes: `Online paid checkout order ${orderId}`,
+                });
+            } else if (lines.length > 0) {
                 const applied = await applyChannelStock(toStockDb(pb), lines, {
                     accountEmail:
                         (updatedOrder as { account_email?: string }).account_email ||
@@ -237,6 +247,10 @@ async function settleCapturedOrderInner(
             .catch((noteErr) => {
                 console.error(`[settlement] Could not flag the stock failure on ${orderId}:`, noteErr);
             });
+    }
+
+    if (websiteOrder && stockFailed) {
+        return { success: false, orderId, error: 'Stock deduction failed; settlement flagged for manual review' };
     }
 
     // Flash-drop holds: complete the reservation for whichever caller settles
