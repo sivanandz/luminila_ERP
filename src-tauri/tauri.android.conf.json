@@ -1,5 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "build": {
+    "frontendDist": "http://127.0.0.1:3210"
+  },
   "bundle": {
     "externalBin": []
   }

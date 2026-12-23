@@ -138,6 +138,10 @@ npm run dev:frontend
 # Equivalent to: next dev
 ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:15eb0c7dc395e002fc9a85352d71eaa361988a9786b425020923637551d281f8 -->
+
 ### 3.3 Option C: Tauri Desktop Development Mode
 
 Run the native desktop shell wrapping the live Next.js dev server:
@@ -148,7 +152,9 @@ npm run tauri:dev
 
 - Hooks into `http://localhost:3000`.
 - Supports Hot Module Replacement (HMR).
-- Tauri automatically supervises the WPPConnect sidecar via `src-tauri/src/lib.rs`.
+- The development launcher starts WPPConnect. Signed-in operators obtain the development token through the authenticated Next.js route.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### 3.4 Option D: Android Development Mode
 
@@ -224,17 +230,21 @@ npx tsx src/scripts/create-admin-user.ts
 
 ## 5. Production Build Pipelines
 
-### 5.1 Step 1: Next.js Static Web Export
+<!-- coderabbit-ai-generated:v1 -->
 
-Tauri requires a static frontend bundle (`output: 'export'` in `next.config.ts`), generating static HTML/CSS/JS in `out/`:
+<!-- coderabbit-ai-generated-section:v1:ce6daa5f3b24236c3228c6675281a872b7ec679e54eb2bb1d4acbc669ce13465 -->
+
+### 5.1 Step 1: Build the desktop frontend
 
 ```bash
-npm run build
+npm run build:desktop
 ```
 
-- Output directory: `out/`
-- Verified: `next.config.ts` automatically switches `output: "export"` when `NODE_ENV === "production"`.
-- Images are unoptimized (`images.unoptimized = true`) to allow direct local file serving without a Node.js server.
+This builds the Next.js standalone server and stages its routes, assets, and desktop startup entry in `server-dist/`. The desktop shell starts the bundled frontend and reserves `127.0.0.1:3211` before opening its window. If another process already owns the port, close that process before starting the desktop app.
+
+The desktop now uses a new origin. After upgrading, sign in again and reapply any settings saved only in the previous WebView. PocketBase data stays in the same location.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### 5.2 Step 2: Compiling the WPPConnect Sidecar Binary
 

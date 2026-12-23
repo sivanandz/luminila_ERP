@@ -19,124 +19,8 @@ static SIDECAR_RUNNING: AtomicBool = AtomicBool::new(false);
 #[cfg(desktop)]
 const PB_PORTS: [u16; 3] = [8090, 8091, 8092];
 
-/// Loopback port for the bundled Next server (server-backed release).
 #[cfg(desktop)]
-const NEXT_SERVER_PORT: u16 = 3210;
-
-/// Loopback port `tauri.conf.json`'s `devUrl` serves the frontend from.
-#[cfg(desktop)]
-const DEV_SERVER_PORT: u16 = 3000;
-
-/// Owns the Next server child process so the app can stop it on exit.
-#[cfg(desktop)]
-#[derive(Default)]
-struct NextServerProcess(Mutex<Option<Child>>);
-
-#[cfg(desktop)]
-async fn check_next_server() -> bool {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(900))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return false,
-    };
-
-    match client
-        .get(format!("http://127.0.0.1:{}/", NEXT_SERVER_PORT))
-        .send()
-        .await
-    {
-        Ok(response) => response.status().is_success() || response.status().is_redirection(),
-        Err(_) => false,
-    }
-}
-
-#[cfg(desktop)]
-fn spawn_next_server(app: &tauri::AppHandle) -> Result<Child, String> {
-    use tauri::path::BaseDirectory;
-
-    let bundled = app
-        .path()
-        .resolve("server/server.js", BaseDirectory::Resource)
-        .ok()
-        .filter(|path| path.exists());
-    let entry = bundled.unwrap_or_else(|| std::path::PathBuf::from(".next/standalone/server.js"));
-
-    if !entry.exists() {
-        return Err(format!(
-            "Next server entry not found (looked for bundled server/server.js and {})",
-            entry.display()
-        ));
-    }
-
-    // A packaged install ships Node beside the app; a developer machine uses the
-    // node on PATH. NEXT_NODE_BIN overrides both.
-    let node = std::env::var("NEXT_NODE_BIN").unwrap_or_else(|_| "node".to_string());
-
-    let mut command = Command::new(node);
-    command
-        .arg(&entry)
-        .env("PORT", NEXT_SERVER_PORT.to_string())
-        .env("HOSTNAME", "127.0.0.1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    command
-        .spawn()
-        .map_err(|e| format!("spawn Next server: {}", e))
-}
-
-#[cfg(desktop)]
-async fn ensure_next_server(app: tauri::AppHandle) -> bool {
-    if check_next_server().await {
-        log::info!("Next server already listening on {}", NEXT_SERVER_PORT);
-        return true;
-    }
-
-    match spawn_next_server(&app) {
-        Ok(mut child) => {
-            for _ in 0..60 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if check_next_server().await {
-                    if let Some(state) = app.try_state::<NextServerProcess>() {
-                        if let Ok(mut slot) = state.0.lock() {
-                            *slot = Some(child);
-                        }
-                    }
-                    log::info!("Next server started on {}", NEXT_SERVER_PORT);
-                    return true;
-                }
-            }
-            log::error!("Next server did not become healthy on {}", NEXT_SERVER_PORT);
-            let _ = child.kill();
-            false
-        }
-        Err(e) => {
-            log::error!("{}", e);
-            false
-        }
-    }
-}
-
-#[cfg(desktop)]
-fn stop_next_server(app: &tauri::AppHandle) {
-    if let Some(state) = app.try_state::<NextServerProcess>() {
-        if let Ok(mut slot) = state.0.lock() {
-            if let Some(mut child) = slot.take() {
-                let _ = child.kill();
-            }
-        }
-    }
-}
+mod desktop_frontend;
 
 /// Owns the PocketBase child process so the app can stop it on exit.
 #[cfg(desktop)]
@@ -242,26 +126,6 @@ static SIDECAR_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 #[cfg(desktop)]
 fn sidecar_token() -> &'static str {
     SIDECAR_TOKEN.get_or_init(generate_sidecar_token).as_str()
-}
-
-/// Origins allowed to receive the sidecar token: the bundled Next server, the
-/// dev server it replaces, and the Tauri asset scheme. Any other URL means the
-/// webview left the app, and the token must not be injected there (SIDE-1).
-#[cfg(desktop)]
-fn is_trusted_frontend_origin(url: &tauri::Url) -> bool {
-    if url.scheme() == "tauri" {
-        return url.host_str() == Some("localhost");
-    }
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return false;
-    }
-    if !matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) {
-        return false;
-    }
-    matches!(
-        url.port_or_known_default(),
-        Some(port) if port == NEXT_SERVER_PORT || port == DEV_SERVER_PORT
-    )
 }
 
 /// Owns the WPPConnect sidecar child so restart/health-monitor/path exits cannot
@@ -647,29 +511,22 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .manage(PocketBaseProcess::default())
-        .manage(NextServerProcess::default())
-        .manage(SidecarProcess::default())
-        // The sidecar token must exist on every document, including after the
-        // webview is navigated to the bundled Next server. Injecting it from a
-        // page-load hook (rather than a one-off eval before navigation, which
-        // the navigation wiped) keeps it available to the app (AI-SYS-15) —
-        // but only the app's own origin may receive it (SIDE-1).
-        .on_page_load(|webview, payload| {
-            if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
-                return;
+        .manage(desktop_frontend::NextProcess::default())
+        .manage(SidecarProcess::default());
+
+    let context = tauri::generate_context!();
+    #[cfg(desktop)]
+    let context = {
+        let mut context = context;
+        if !tauri::is_dev() {
+            // Tauri normally creates configured windows before calling setup.
+            // The release window must wait until the shell owns the listener.
+            for window in &mut context.config_mut().app.windows {
+                window.create = false;
             }
-            if !is_trusted_frontend_origin(payload.url()) {
-                log::warn!(
-                    "Not injecting the sidecar token: {} is outside the app origin",
-                    payload.url()
-                );
-                return;
-            }
-            let script = format!("window.__WPPCONNECT_SECRET__ = {:?};", sidecar_token());
-            if let Err(e) = webview.eval(script) {
-                log::warn!("Could not inject the sidecar token into the webview: {}", e);
-            }
-        });
+        }
+        context
+    };
 
     let app = builder
         .setup(|app| {
@@ -684,18 +541,17 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
-                // Start sidecar on app launch
-                let app_handle = app.handle().clone();
-                match start_sidecar(&app_handle) {
-                    Ok(()) => log::info!("WPPConnect sidecar started"),
-                    Err(e) => log::warn!("Failed to start sidecar: {} (will retry)", e),
-                }
+                // Dev uses the launcher and its authenticated sidecar-token API.
+                if !tauri::is_dev() {
+                    desktop_frontend::start(app)?;
+                    let app_handle = app.handle().clone();
+                    match start_sidecar(&app_handle) {
+                        Ok(()) => log::info!("WPPConnect sidecar started"),
+                        Err(e) => log::warn!("Failed to start sidecar: {} (will retry)", e),
+                    }
 
-                // Start health monitoring loop
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    health_monitor_loop(app_handle).await;
-                });
+                    tauri::async_runtime::spawn(health_monitor_loop(app_handle));
+                }
 
                 // Start PocketBase (or reuse the dev instance), then supervise it
                 let pb_handle = app.handle().clone();
@@ -707,23 +563,6 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     pocketbase_monitor_loop(pb_monitor_handle).await;
                 });
-
-                // Server-backed release: start the bundled Next server, then
-                // point the webview at it once it answers. In dev the window is
-                // already on the Next dev server, so this is a no-op.
-                let next_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let ready = ensure_next_server(next_handle.clone()).await;
-                    if ready {
-                        if let Some(window) = next_handle.get_webview_window("main") {
-                            let script = format!(
-                                "if (location.port !== '{}') {{ location.replace('http://127.0.0.1:{}/'); }}",
-                                NEXT_SERVER_PORT, NEXT_SERVER_PORT
-                            );
-                            let _ = window.eval(&script);
-                        }
-                    }
-                });
             }
 
             Ok(())
@@ -733,7 +572,7 @@ pub fn run() {
             restart_sidecar,
             get_pocketbase_status
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
@@ -741,7 +580,7 @@ pub fn run() {
         if let RunEvent::Exit = event {
             stop_sidecar(app_handle);
             stop_pocketbase(app_handle);
-            stop_next_server(app_handle);
+            desktop_frontend::stop(app_handle);
         }
         #[cfg(not(desktop))]
         let _ = (app_handle, event);
