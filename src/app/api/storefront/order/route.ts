@@ -341,9 +341,21 @@ export async function POST(req: Request) {
             );
         }
 
+        // JSON is untyped at runtime. Accept only the methods sent by checkout,
+        // so dispatch cannot recognize a COD method that pricing didn't charge.
+        const { paymentMethod } = body;
+        if (paymentMethod !== "razorpay_online" && paymentMethod !== "whatsapp_concierge" && paymentMethod !== "cod") {
+            return NextResponse.json(
+                { success: false, error: "Invalid payment method." },
+                { status: 400, headers: CORS_HEADERS }
+            );
+        }
+        const isOnlinePayment = paymentMethod === "razorpay_online";
+        const isCod = paymentMethod === "cod";
+
         // CO-05: a prepare request must be able to create a gateway order. Fail
         // before writing anything when the gateway is not configured.
-        if (body.paymentMethod === "razorpay_online" && body.prepareGateway && !gatewayConfigured()) {
+        if (isOnlinePayment && body.prepareGateway && !gatewayConfigured()) {
             return NextResponse.json(
                 {
                     success: false,
@@ -463,8 +475,7 @@ export async function POST(req: Request) {
                 // SF-9: an idempotency key reused with a different payment method
                 // must not look like a successful payment of the earlier order.
                 const storedMethod = String((existing as { payment_method?: string }).payment_method || "");
-                const requestedMethod = String(body.paymentMethod || "");
-                if (storedMethod && requestedMethod && storedMethod !== requestedMethod) {
+                if (storedMethod && storedMethod !== paymentMethod) {
                     return NextResponse.json(
                         {
                             success: false,
@@ -537,7 +548,7 @@ export async function POST(req: Request) {
                 }
                 // A retried prepare request must return the same gateway order,
                 // not create a second one (CO-05 idempotency).
-                if (body.paymentMethod === "razorpay_online" && body.prepareGateway) {
+                if (isOnlinePayment && body.prepareGateway) {
                     const row = await client.collection("sales_orders").getOne(existing.id);
                     if (row.gateway_order_id) {
                         return NextResponse.json(
@@ -574,7 +585,7 @@ export async function POST(req: Request) {
                                 .update(existing.id, {
                                     gateway: "razorpay",
                                     gateway_order_id: gw.orderId,
-                                    payment_method: body.paymentMethod,
+                                    payment_method: paymentMethod,
                                 });
                         } catch {
                             await client.collection("sales_orders")
@@ -855,7 +866,7 @@ export async function POST(req: Request) {
             // client-sent `shippingCharges` is ignored — otherwise a tampered
             // checkout could waive both fees. Tax-inclusive total below.
             const shippingFee = calculatedSubtotal >= 799 ? 0 : 99;
-            const codFee = body.paymentMethod === "cod" ? 99 : 0;
+            const codFee = isCod ? 99 : 0;
             const shippingCharges = shippingFee + codFee;
             // The charged amount stays exactly what the customer saw at
             // checkout: subtotal - discount + shipping. Tax is contained
@@ -888,8 +899,8 @@ export async function POST(req: Request) {
             });
 
             // Online orders remain draft until Razorpay webhook confirms payment; COD/concierge orders are confirmed
-            const orderStatus = body.paymentMethod === "razorpay_online" ? "draft" : "confirmed";
-            const paymentStatus = body.paymentMethod === "cod" ? "UNPAID" : "PENDING";
+            const orderStatus = isOnlinePayment ? "draft" : "confirmed";
+            const paymentStatus = isCod ? "UNPAID" : "PENDING";
 
             const shippingAddressLine = [
                 body.shippingAddress,
@@ -939,21 +950,21 @@ export async function POST(req: Request) {
                     tax_total: tax.taxTotal,
                     total: calculatedTotal,
                     payment_status: paymentStatus,
-                    payment_method: body.paymentMethod,
+                    payment_method: paymentMethod,
                     buyer_state_code: buyerStateCode,
                     place_of_supply: placeOfSupply,
                     buyer_gstin: buyerGstin,
                     buyer_company: buyerCompany,
                     campaign: campaignName,
                     capture_source: "storefront",
-                    gateway: body.paymentMethod === "razorpay_online" ? "razorpay" : "",
+                    gateway: isOnlinePayment ? "razorpay" : "",
                     // Never trust a client-supplied payment id at intake (audit
                     // N-C3): stamping someone else's id here made the confirm
                     // endpoint's global replay check 409 the legitimate
                     // settlement. Settlement writes the verified id.
                     gateway_payment_id: "",
                     account_email: boundAdminEmail,
-                    internal_notes: `Storefront Web Order [${body.paymentMethod.toUpperCase()} | Domain: ${boundDomain} | Admin: ${boundAdminEmail}]. Courier: ${
+                    internal_notes: `Storefront Web Order [${paymentMethod.toUpperCase()} | Domain: ${boundDomain} | Admin: ${boundAdminEmail}]. Courier: ${
                         body.assignedCourier || "Smart Routing"
                     }. Coupon: ${body.couponCode || "None"}. Txn: ${body.razorpayPaymentId || "N/A"}. Campaign: ${
                         body.campaign || "direct"
@@ -1119,7 +1130,7 @@ export async function POST(req: Request) {
             // Unified channel stock: COD/offline orders settle at intake; an online
             // order deducts when its paid webhook confirms. The service's atomic
             // decrement is the last-unit guard shared by POS, WhatsApp and web.
-            if (body.paymentMethod !== "razorpay_online") {
+            if (!isOnlinePayment) {
                 try {
                     await applyChannelStock(toStockDb(client), stockLines, {
                         accountEmail: boundAdminEmail,
@@ -1143,7 +1154,7 @@ export async function POST(req: Request) {
             // already settled at intake. An online order that is abandoned at
             // the gateway must not leave a phantom `sales` row; its mirror is
             // written by settleCapturedOrder after capture (SF-16).
-            if (body.paymentMethod !== "razorpay_online") {
+            if (!isOnlinePayment) {
                 await client
                     .collection("sales")
                     .create({
@@ -1156,7 +1167,7 @@ export async function POST(req: Request) {
                         subtotal: calculatedSubtotal,
                         discount: verifiedDiscount,
                         total: calculatedTotal,
-                        payment_method: body.paymentMethod === "cod" ? "cash" : "upi",
+                        payment_method: isCod ? "cash" : "upi",
                         status: "pending",
                         campaign: campaign?.id || undefined,
                         campaign_name: campaignName,
@@ -1186,7 +1197,7 @@ export async function POST(req: Request) {
             // CO-05 prepare phase: the order (and its lines) now exist. Create
             // the Razorpay order that carries this order id in its notes and
             // return the checkout parameters. No charge happens yet.
-            if (body.paymentMethod === "razorpay_online" && body.prepareGateway) {
+            if (isOnlinePayment && body.prepareGateway) {
                 const gateway = await createGatewayOrder({
                     amountRupees: calculatedTotal,
                     receipt: txnId,
@@ -1217,7 +1228,7 @@ export async function POST(req: Request) {
                         .update(salesOrder.id, {
                             gateway: "razorpay",
                             gateway_order_id: gateway.orderId,
-                            payment_method: body.paymentMethod,
+                            payment_method: paymentMethod,
                         });
                 } catch {
                     await client.collection("sales_orders")
@@ -1247,7 +1258,7 @@ export async function POST(req: Request) {
             // concierge bump and award at intake; online orders do both at the
             // paid webhook, so a draft never inflates lifetime spend or points
             // before money exists (§12.4.1 A29 correction).
-            if (body.paymentMethod !== "razorpay_online") {
+            if (!isOnlinePayment) {
                 await applyPurchaseAggregates(client, customerId, calculatedTotal);
                 try {
                     // CO-08: loyalty runs against the per-tenant client, not the
