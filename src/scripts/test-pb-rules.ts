@@ -14,6 +14,7 @@
  */
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { DEFAULT_SETUP_ROLES } from '../lib/setup';
 
 const BASE = process.env.PB_RULES_URL;
 const EMAIL = process.env.PB_RULES_EMAIL;
@@ -122,7 +123,10 @@ async function main(): Promise<void> {
         (await findOne('users', `email="${email}"`)) ?? pbId((await create('users', { email, account_email: tenant, name: email, is_active: true, ...NEW_USER })).data.id);
     /** `owner` is the tenant of a custom role, or '' for a system role. */
     const ensureRole = async (name: string, owner: string): Promise<string> =>
-        (await findOne('roles', `name="${name}"`)) ?? pbId((await create('roles', { name, is_system: !owner, account_email: owner, permissions: {} })).data.id);
+        (await findOne('roles', `name="${name}"`)) ?? pbId((await create('roles', {
+            name, is_system: !owner, account_email: owner,
+            permissions: DEFAULT_SETUP_ROLES.find((role) => role.name === name)?.permissions ?? {},
+        })).data.id);
 
     const roleId: Record<string, string> = {};
     for (const name of [...SYSTEM_ROLES, 'Custom Clerk']) {
@@ -184,6 +188,39 @@ async function main(): Promise<void> {
     console.log('pb-rules');
     const snapshot = process.env.PB_RULES_SNAPSHOT === '1';
     const matrix: Record<string, Record<string, string>> = {};
+
+    if (!snapshot) {
+        await test('purchase order and line creation require a tenant procurement grant', async () => {
+            const assertCreate = async (persona: string, allowed: boolean) => {
+                for (const collection of ['purchase_orders', 'purchase_order_items']) {
+                    const body = await minimalRecord(collection, A);
+                    const reply = await create(collection, body, tokens[persona]);
+                    if (ok(reply)) await remove(collection, pbId(reply.data.id));
+                    assert.equal(reply.status, allowed ? 200 : 400,
+                        `${persona} creating ${collection}: ${JSON.stringify(reply.data).slice(0, 200)}`);
+                }
+            };
+            const setCustomPermissions = async (purchaseOrders: string | string[]) => {
+                const reply = await api(recordPath('roles', roleId['Custom Clerk']), {
+                    method: 'PATCH', token: superuser,
+                    body: { permissions: { purchase_orders: purchaseOrders, sales: ['create'] } },
+                });
+                assert.equal(reply.status, 200, 'could not change the custom role fixture');
+            };
+            for (const persona of ['admin', 'manager']) await assertCreate(persona, true);
+            for (const persona of ['staff', 'viewer', 'norole', 'adminB']) await assertCreate(persona, false);
+            try {
+                await setCustomPermissions(['read']);
+                await assertCreate('custom', false);
+                await setCustomPermissions(['read', 'create']);
+                await assertCreate('custom', true);
+                await setCustomPermissions('create');
+                await assertCreate('custom', false);
+            } finally {
+                await setCustomPermissions([]);
+            }
+        });
+    }
 
     for (const collection of WRITER_COLLECTIONS) {
         const name = `${collection}: only owner / Admin / Manager / Staff / custom roles may write`;
