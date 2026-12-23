@@ -7,6 +7,7 @@
  *  - the drop, its item snapshot and the drop price are read from PocketBase;
  *    the client never supplies a price, a tenant id it could spoof into another
  *    account, or a stock quantity;
+ *  - authenticated buyers use their verified WhatsApp number for every POST;
  *  - `reserve` creates a 10-minute hold in `flash_drop_reservations` under the
  *    drop's tenant, enforcing `allocatedStock - live holds` server-side;
  *  - `pay-intent` writes a real `sales_orders` + `sales_order_items` document and
@@ -23,6 +24,8 @@
  */
 
 import { NextResponse } from "next/server";
+import { extractBearer } from "@/lib/api-auth";
+import { verifyCustomerToken } from "@/lib/customer-token";
 import { FixedWindowRateLimiter, clientKeyFromHeaders } from "@/lib/rate-limit";
 import { createTenantClient, sanitizeFilter } from "@/lib/pocketbase";
 import { resolvePublicStorefrontTenant } from "@/lib/storefront";
@@ -269,9 +272,7 @@ async function findLiveReservation(
     const nowIso = new Date().toISOString();
     const filter = tenantFilter(
         accountEmail,
-        `drop = "${sanitizeFilter(dropId)}" && variant = "${sanitizeFilter(variantId)}" && phone ~ "${sanitizeFilter(
-            phoneLast10(phone)
-        )}" && status = "active" && expires_at > "${sanitizeFilter(pbBound(nowIso))}"`
+        `drop = "${sanitizeFilter(dropId)}" && variant = "${sanitizeFilter(variantId)}" && phone = "${sanitizeFilter(canonicalPhone(phone))}" && status = "active" && expires_at > "${sanitizeFilter(pbBound(nowIso))}"`
     );
     return client.collection(RESERVATION_COLLECTION).getFirstListItem(filter).catch(() => null);
 }
@@ -419,7 +420,20 @@ export async function POST(req: Request) {
             { status: 400, headers: CORS_HEADERS }
         );
     }
-    const phone = phoneLast10(body.phone || "");
+    const buyer = verifyCustomerToken(extractBearer(req));
+    if (!buyer) {
+        return NextResponse.json(
+            { success: false, error: "Verify your WhatsApp number to continue." },
+            { status: 401, headers: CORS_HEADERS }
+        );
+    }
+    const phone = phoneLast10(buyer.phone);
+    if (buyer.tenant !== accountEmail || phone.length !== 10 || phone !== phoneLast10(body.phone || "")) {
+        return NextResponse.json(
+            { success: false, error: "This checkout does not match the verified WhatsApp number and store." },
+            { status: 403, headers: CORS_HEADERS }
+        );
+    }
 
     try {
         const client = await createTenantClient(accountEmail);
@@ -449,12 +463,6 @@ async function handleReserve(
     phone: string,
     ip: string
 ): Promise<NextResponse> {
-    if (phone.length < 10) {
-        return NextResponse.json(
-            { success: false, error: "A valid 10-digit WhatsApp phone number is required." },
-            { status: 400, headers: CORS_HEADERS }
-        );
-    }
     if (!checkLimit(`ip:reserve:${ip}`, 30) || !checkLimit(`reserve:${accountEmail}:${phone}`, 10)) {
         return NextResponse.json(
             { success: false, error: "Too many reservation attempts. Please wait a few minutes." },
@@ -486,7 +494,7 @@ async function handleReserve(
 
     await expireStale(client, accountEmail, record.id);
 
-    // A retry from the same phone returns the live hold instead of consuming a
+    // A retry by the verified buyer returns the live hold instead of consuming a
     // second unit (the partial unique index enforces the same rule).
     const existing = await findLiveReservation(client, accountEmail, record.id, item.variantId, phone);
     if (existing) {
@@ -584,12 +592,6 @@ async function handlePayIntent(
             { status: 503, headers: CORS_HEADERS }
         );
     }
-    if (phone.length < 10) {
-        return NextResponse.json(
-            { success: false, error: "A valid 10-digit WhatsApp phone number is required." },
-            { status: 400, headers: CORS_HEADERS }
-        );
-    }
     const address = String(body.address || "").trim();
     if (!address) {
         return NextResponse.json(
@@ -675,18 +677,6 @@ async function handlePayIntent(
         gstRegistered: storeTax.gstRegistered,
     });
 
-    const customer = await upsertChannelCustomer(client, {
-        tenantEmail: accountEmail,
-        name: String(body.name || "").trim() || "WhatsApp Customer",
-        phone,
-        address,
-        city: String(body.city || "").trim(),
-        state: String(body.state || "").trim(),
-        stateCode: buyerStateCode,
-        pincode: String(body.pincode || "").trim(),
-        source: "whatsapp_flash_drop",
-    });
-
     const orderNumber = `ORD-FD-${reservation.id}`;
 
     // Idempotency: one order per reservation. A retried pay-intent reuses the
@@ -694,7 +684,17 @@ async function handlePayIntent(
     let salesOrder = await client
         .collection("sales_orders")
         .getFirstListItem(tenantFilter(accountEmail, `order_number = "${sanitizeFilter(orderNumber)}"`))
-        .catch(() => null);
+        .catch((err: { status?: number }) => {
+            if (err.status === 404) return null;
+            throw err;
+        });
+
+    if (salesOrder && phoneLast10(salesOrder.customer_phone) !== phone) {
+        return NextResponse.json(
+            { success: false, error: "This order does not belong to the verified buyer." },
+            { status: 403, headers: CORS_HEADERS }
+        );
+    }
 
     if (salesOrder && String(salesOrder.payment_status || "").toUpperCase() === "PAID") {
         return NextResponse.json(
@@ -705,6 +705,20 @@ async function handlePayIntent(
                 orderNumber,
             },
             { status: 200, headers: CORS_HEADERS }
+        );
+    }
+
+    // Reuse only when the buyer supplied the saved delivery details. This
+    // also prevents silent payment against mismatched orders made before
+    // phone verification was required.
+    if (salesOrder && (
+        String(salesOrder.shipping_address || "") !== addressLine ||
+        String(salesOrder.billing_address || "") !== addressLine ||
+        String(salesOrder.buyer_state_code || "") !== buyerStateCode
+    )) {
+        return NextResponse.json(
+            { success: false, error: "The delivery details differ from the saved order. Check your address or contact the store before paying." },
+            { status: 409, headers: CORS_HEADERS }
         );
     }
 
@@ -728,6 +742,18 @@ async function handlePayIntent(
     }
 
     if (!salesOrder) {
+        const customer = await upsertChannelCustomer(client, {
+            tenantEmail: accountEmail,
+            name: String(body.name || "").trim() || "WhatsApp Customer",
+            phone,
+            address,
+            city: String(body.city || "").trim(),
+            state: String(body.state || "").trim(),
+            stateCode: buyerStateCode,
+            pincode: String(body.pincode || "").trim(),
+            source: "whatsapp_flash_drop",
+        });
+
         const createdOrder = await client.collection("sales_orders").create({
             order_number: orderNumber,
             order_type: "sales_order",
@@ -936,9 +962,7 @@ async function handleOrderConfirmation(
         );
     }
     const orderPhone = phoneLast10(String(order.customer_phone || ""));
-    // Phone proof is mandatory when the order carries one (audit M-03): a
-    // caller who omits `phone` no longer skips ownership verification.
-    if (orderPhone && orderPhone !== phone) {
+    if (orderPhone !== phone) {
         return NextResponse.json(
             { success: false, error: "This order belongs to a different phone number." },
             { status: 403, headers: CORS_HEADERS }
