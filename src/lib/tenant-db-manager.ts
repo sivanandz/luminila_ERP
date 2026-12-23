@@ -218,6 +218,15 @@ const PRIMARY_PORT_TTL_MS = 30_000;
 let primaryPortCache: { port: number; at: number } | null = null;
 
 export async function resolvePrimaryPocketBasePort(): Promise<number> {
+    // Native desktop startup has already identified the bundled database.
+    const desktopPort = process.env.LUMINILA_DESKTOP_POCKETBASE_PORT;
+    if (desktopPort !== undefined) {
+        const port = Number(desktopPort);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error('Invalid managed desktop PocketBase port');
+        }
+        return port;
+    }
     // Runs on every authenticated request. Probing both candidate ports costs
     // ~2 health-check timeouts when PB is elsewhere, so cache the answer for a
     // short TTL; a PB restart on a new port re-resolves within 30 s.

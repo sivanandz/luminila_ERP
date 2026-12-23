@@ -146,9 +146,15 @@ Run the native desktop shell wrapping the live Next.js dev server:
 npm run tauri:dev
 ```
 
-- Hooks into `http://localhost:3000`.
-- Supports Hot Module Replacement (HMR).
-- Tauri automatically supervises the WPPConnect sidecar via `src-tauri/src/lib.rs`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b796f2b564c7cb76d6ad1c8fcf9b5950e990c4a013f955e01bfdadbf220fa884 -->
+
+The desktop shell starts its own Next development server on `http://127.0.0.1:3210` with hot reload, and supervises PocketBase and the WhatsApp sidecar. PocketBase uses the desktop application's `pb_data` directory and a loopback port selected at startup. If you previously ran desktop development against a separate database, initialize or migrate the data into the desktop database before signing in.
+
+Desktop builds require single-account mode and use the bundled database. For a separate PocketBase server or multiple accounts, use the browser deployment.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### 3.4 Option D: Android Development Mode
 

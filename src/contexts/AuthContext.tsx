@@ -96,7 +96,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // proves nothing about the account's current state: deactivated users
         // keep their old JWT until they reload, so refresh it and drop the
         // session when the server rejects it (A-20).
-        autoDiscoverPocketBase().finally(async () => {
+        autoDiscoverPocketBase().then(async () => {
             if (pb.authStore.isValid) {
                 try {
                     await pb.collection("users").authRefresh();
@@ -112,6 +112,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 }
             }
             await updateAuthState(pb.authStore.model);
+        }).catch(() => {
+            setIsLoading(false);
         });
 
         // Subscribe to auth changes
