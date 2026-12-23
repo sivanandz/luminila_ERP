@@ -451,16 +451,28 @@ async function assertVariantOwned(variantId: string | undefined): Promise<void> 
     }
 }
 
-/** Stable 15-char id for a credit-note approval claim (S-13). */
-function creditNoteClaimId(noteId: string, kind = 'approval'): string {
+/** FNV-1a (32-bit) in base36: the 12-char body shared by every claim id. */
+function claimId(prefix: string, input: string): string {
     let hash = 2166136261 >>> 0;
-    // Approval keeps its original id so a claim left by an earlier build still collides.
-    const input = kind === 'approval' ? noteId : `${kind}:${noteId}`;
     for (let index = 0; index < input.length; index += 1) {
         hash ^= input.charCodeAt(index);
         hash = Math.imul(hash, 16777619) >>> 0;
     }
-    return `cna${hash.toString(36).padStart(12, '0').slice(0, 12)}`;
+    return `${prefix}${hash.toString(36).padStart(12, '0').slice(0, 12)}`;
+}
+
+/** Stable 15-char id for a credit-note approval claim (S-13). */
+function creditNoteClaimId(noteId: string, kind = 'approval'): string {
+    // Approval keeps its original id so a claim left by an earlier build still collides.
+    return claimId('cna', kind === 'approval' ? noteId : `${kind}:${noteId}`);
+}
+
+/**
+ * Advisory return-line claim id: the `cnr` namespace can never collide with the
+ * `cna` approval/settlement claims, even if two hashes matched.
+ */
+function returnLineClaimId(invoiceItemId: string): string {
+    return claimId('cnr', `return-line:${invoiceItemId}`);
 }
 
 /** PocketBase reports a client-supplied id clash as a 400 validation_not_unique. */
@@ -468,6 +480,45 @@ function isDuplicateIdError(error: unknown): boolean {
     const candidate = error as { status?: number; data?: { data?: Record<string, { code?: string }> } };
     return candidate?.status === 400
         && candidate?.data?.data?.id?.code === 'validation_not_unique';
+}
+
+/**
+ * Advisory, best-effort claim on a return line, held while a return is being
+ * validated and written. It is UX only: the atomic guarantee is the SQLite
+ * trigger (1795900000_credit_note_return_allowance). A duplicate means another
+ * return for the line is in flight, so we back off and retry once, then proceed
+ * without the claim - a crashed client's claim costs a short delay, never a
+ * permanent lock, and never a lost over-return check.
+ */
+async function claimReturnLine(invoiceItemId: string, tenantEmail: string): Promise<boolean> {
+    const id = returnLineClaimId(invoiceItemId);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 750));
+        try {
+            await pb.collection('activity_logs').create({
+                id,
+                account_email: tenantEmail,
+                entity_type: 'return_line_claim',
+                entity_id: invoiceItemId,
+                action: 'reserve',
+                description: `Advisory claim: return on invoice line ${invoiceItemId}`,
+            });
+            return true;
+        } catch (err) {
+            if (!isDuplicateIdError(err)) {
+                console.error(`[returns] Return-line claim ${id} unavailable; continuing unclaimed:`, err);
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+/** Release an advisory return-line claim; a claim we never held is a no-op. */
+async function releaseReturnLine(invoiceItemId: string): Promise<void> {
+    await pb.collection('activity_logs').delete(returnLineClaimId(invoiceItemId)).catch((err) =>
+        console.error(`[returns] Could not release the return-line claim for ${invoiceItemId}:`, err)
+    );
 }
 
 /**
@@ -1019,106 +1070,120 @@ export async function createReturnFromInvoice(
         throw new Error(`Invoice item(s) not found on this invoice: ${unknownIds.join(', ')}`);
     }
 
-    // A failed history read must block the return: treating it as "nothing was
-    // returned before" lets the same line be credited twice on a DB hiccup (RET-6).
-    const priorReturns = await pb
-        .collection('credit_note_items')
-        .getFullList<{ original_invoice_item?: string; quantity?: number }>({
-            filter: `credit_note.original_invoice="${sanitizeFilter(invoiceId)}" && credit_note.status != "cancelled" && account_email = "${sanitizeFilter(getCurrentTenantEmail())}"`,
-            fields: 'original_invoice_item,quantity,account_email',
-        })
-        .catch((err) => {
-            throw new Error(
-                `Could not verify previously returned quantities; return blocked. ${err instanceof Error ? err.message : String(err)}`
+    // Advisory claim per return line (UX only): it serializes two tabs returning
+    // the same line so the second gets a clear conflict instead of a wasted
+    // credit-note number. The SQLite trigger is the real guarantee, so a claim
+    // we cannot get is not fatal.
+    const tenantEmail = getCurrentTenantEmail();
+    const claimedIds: string[] = [];
+    try {
+        for (const itemId of [...requestedIds].sort()) {
+            if (await claimReturnLine(itemId, tenantEmail)) claimedIds.push(itemId);
+        }
+
+        // A failed history read must block the return: treating it as "nothing was
+        // returned before" lets the same line be credited twice on a DB hiccup (RET-6).
+        const priorReturns = await pb
+            .collection('credit_note_items')
+            .getFullList<{ original_invoice_item?: string; quantity?: number }>({
+                filter: `credit_note.original_invoice="${sanitizeFilter(invoiceId)}" && credit_note.status != "cancelled" && account_email = "${sanitizeFilter(getCurrentTenantEmail())}"`,
+                fields: 'original_invoice_item,quantity,account_email',
+            })
+            .catch((err) => {
+                throw new Error(
+                    `Could not verify previously returned quantities; return blocked. ${err instanceof Error ? err.message : String(err)}`
+                );
+            });
+
+        const priorByItem = new Map<string, number>();
+        for (const prior of priorReturns) {
+            if (!prior.original_invoice_item) continue;
+            priorByItem.set(
+                prior.original_invoice_item,
+                (priorByItem.get(prior.original_invoice_item) || 0) + (prior.quantity || 0)
             );
+        }
+
+        const validation = validateReturnQuantities(
+            itemsToReturn.map((item) => ({
+                invoiceItemId: item.id,
+                description: item.description,
+                ordered: item.quantity,
+                alreadyReturned: priorByItem.get(item.id) || 0,
+                requested: returnItems.find((ri) => ri.invoice_item_id === item.id)?.quantity || 0,
+            }))
+        );
+        if (!validation.ok) {
+            throw new Error(validation.errors.join(' '));
+        }
+
+        // Calculate totals
+        let taxableValue = 0;
+        let cgstAmount = 0;
+        let sgstAmount = 0;
+        let igstAmount = 0;
+
+        const creditNoteItems: Omit<CreditNoteItem, 'id' | 'credit_note_id'>[] = itemsToReturn.map((item) => {
+            const returnItem = returnItems.find(ri => ri.invoice_item_id === item.id)!;
+            const qty = returnItem.quantity;
+            // Prorate each component and round to paise: raw float division left
+            // IEEE-754 tails in the credit note totals (POS-18).
+            const roundToTwo = (value: number) => Math.round((Number(value) || 0) * 100) / 100;
+            const originalQty = Math.max(1, Number(item.quantity) || 1);
+
+            const itemTaxable = roundToTwo((item.taxable_amount / originalQty) * qty);
+            const itemCgst = roundToTwo(((item.cgst_amount || 0) / originalQty) * qty);
+            const itemSgst = roundToTwo(((item.sgst_amount || 0) / originalQty) * qty);
+            const itemIgst = roundToTwo(((item.igst_amount || 0) / originalQty) * qty);
+            const itemTotal = roundToTwo(itemTaxable + itemCgst + itemSgst + itemIgst);
+
+            taxableValue += itemTaxable;
+            cgstAmount += itemCgst;
+            sgstAmount += itemSgst;
+            igstAmount += itemIgst;
+
+            return {
+                variant_id: item.variant,
+                original_invoice_item_id: item.id,
+                description: item.description,
+                hsn_code: item.hsn_code,
+                quantity: qty,
+                unit_price: item.unit_price,
+                discount_percent: item.discount_percent,
+                discount_amount: roundToTwo(((item.discount_amount || 0) / originalQty) * qty),
+                taxable_amount: itemTaxable,
+                gst_rate: item.gst_rate || 0,
+                cgst_amount: itemCgst,
+                sgst_amount: itemSgst,
+                igst_amount: itemIgst,
+                total_amount: itemTotal,
+            };
         });
 
-    const priorByItem = new Map<string, number>();
-    for (const prior of priorReturns) {
-        if (!prior.original_invoice_item) continue;
-        priorByItem.set(
-            prior.original_invoice_item,
-            (priorByItem.get(prior.original_invoice_item) || 0) + (prior.quantity || 0)
+        const totalTax = Math.round((cgstAmount + sgstAmount + igstAmount) * 100) / 100;
+        const grandTotal = Math.round((taxableValue + totalTax) * 100) / 100;
+
+        return createCreditNote(
+            {
+                original_invoice_id: invoiceId,
+                return_reason: reason,
+                notes,
+                buyer_name: invoice.buyer_name,
+                buyer_address: invoice.buyer_address,
+                buyer_gstin: invoice.buyer_gstin,
+                buyer_state_code: invoice.buyer_state_code,
+                taxable_value: taxableValue,
+                cgst_amount: cgstAmount,
+                sgst_amount: sgstAmount,
+                igst_amount: igstAmount,
+                total_tax: totalTax,
+                grand_total: grandTotal,
+            },
+            creditNoteItems
         );
+    } finally {
+        for (const itemId of claimedIds) await releaseReturnLine(itemId);
     }
-
-    const validation = validateReturnQuantities(
-        itemsToReturn.map((item) => ({
-            invoiceItemId: item.id,
-            description: item.description,
-            ordered: item.quantity,
-            alreadyReturned: priorByItem.get(item.id) || 0,
-            requested: returnItems.find((ri) => ri.invoice_item_id === item.id)?.quantity || 0,
-        }))
-    );
-    if (!validation.ok) {
-        throw new Error(validation.errors.join(' '));
-    }
-
-    // Calculate totals
-    let taxableValue = 0;
-    let cgstAmount = 0;
-    let sgstAmount = 0;
-    let igstAmount = 0;
-
-    const creditNoteItems: Omit<CreditNoteItem, 'id' | 'credit_note_id'>[] = itemsToReturn.map((item) => {
-        const returnItem = returnItems.find(ri => ri.invoice_item_id === item.id)!;
-        const qty = returnItem.quantity;
-        // Prorate each component and round to paise: raw float division left
-        // IEEE-754 tails in the credit note totals (POS-18).
-        const roundToTwo = (value: number) => Math.round((Number(value) || 0) * 100) / 100;
-        const originalQty = Math.max(1, Number(item.quantity) || 1);
-
-        const itemTaxable = roundToTwo((item.taxable_amount / originalQty) * qty);
-        const itemCgst = roundToTwo(((item.cgst_amount || 0) / originalQty) * qty);
-        const itemSgst = roundToTwo(((item.sgst_amount || 0) / originalQty) * qty);
-        const itemIgst = roundToTwo(((item.igst_amount || 0) / originalQty) * qty);
-        const itemTotal = roundToTwo(itemTaxable + itemCgst + itemSgst + itemIgst);
-
-        taxableValue += itemTaxable;
-        cgstAmount += itemCgst;
-        sgstAmount += itemSgst;
-        igstAmount += itemIgst;
-
-        return {
-            variant_id: item.variant,
-            original_invoice_item_id: item.id,
-            description: item.description,
-            hsn_code: item.hsn_code,
-            quantity: qty,
-            unit_price: item.unit_price,
-            discount_percent: item.discount_percent,
-            discount_amount: roundToTwo(((item.discount_amount || 0) / originalQty) * qty),
-            taxable_amount: itemTaxable,
-            gst_rate: item.gst_rate || 0,
-            cgst_amount: itemCgst,
-            sgst_amount: itemSgst,
-            igst_amount: itemIgst,
-            total_amount: itemTotal,
-        };
-    });
-
-    const totalTax = Math.round((cgstAmount + sgstAmount + igstAmount) * 100) / 100;
-    const grandTotal = Math.round((taxableValue + totalTax) * 100) / 100;
-
-    return createCreditNote(
-        {
-            original_invoice_id: invoiceId,
-            return_reason: reason,
-            notes,
-            buyer_name: invoice.buyer_name,
-            buyer_address: invoice.buyer_address,
-            buyer_gstin: invoice.buyer_gstin,
-            buyer_state_code: invoice.buyer_state_code,
-            taxable_value: taxableValue,
-            cgst_amount: cgstAmount,
-            sgst_amount: sgstAmount,
-            igst_amount: igstAmount,
-            total_tax: totalTax,
-            grand_total: grandTotal,
-        },
-        creditNoteItems
-    );
 }
 
 // ===========================================
