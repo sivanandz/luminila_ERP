@@ -2,9 +2,8 @@
 /**
  * Responsive overflow audit.
  *
- * Drives the locally installed Chrome over the DevTools protocol (no npm
- * dependency: Node's global WebSocket is enough) and measures every reachable
- * route at phone, tablet and desktop widths. It reports three things:
+ * Drives the locally installed Chrome over a DevTools pipe and measures every
+ * reachable route at phone, tablet and desktop widths. It reports three things:
  *
  *   1. page overflow   - the document scrolls horizontally (always a bug)
  *   2. viewport escapes - an element's box crosses the viewport edge
@@ -20,10 +19,9 @@
  * Exit code is 1 when any page overflows horizontally or any text spills.
  */
 
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import puppeteer from 'puppeteer-core';
 
 const ROOT = process.cwd();
 const APP_DIR = path.join(ROOT, 'src', 'app');
@@ -89,86 +87,6 @@ function pickChrome() {
     if (fs.existsSync(candidate)) return candidate;
   }
   return null;
-}
-
-async function waitFor(url, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return await res.json();
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error(`Timed out waiting for ${url}`);
-}
-
-function connect(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  let seq = 0;
-  const pending = new Map();
-  const listeners = new Map();
-
-  const ready = new Promise((resolve, reject) => {
-    ws.addEventListener('open', () => resolve());
-    ws.addEventListener('error', (event) => reject(new Error(`CDP socket error: ${event?.message || 'unknown'}`)));
-  });
-
-  ws.addEventListener('message', (event) => {
-    let msg;
-    try {
-      msg = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
-      else resolve(msg.result);
-      return;
-    }
-    if (msg.method) {
-      for (const fn of listeners.get(msg.method) || []) fn(msg.params);
-    }
-  });
-
-  return {
-    ready,
-    send(method, params = {}) {
-      const id = ++seq;
-      return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        ws.send(JSON.stringify({ id, method, params }));
-      });
-    },
-    once(method) {
-      return new Promise((resolve) => {
-        const list = listeners.get(method) || [];
-        const fn = (params) => {
-          const idx = list.indexOf(fn);
-          if (idx >= 0) list.splice(idx, 1);
-          resolve(params);
-        };
-        list.push(fn);
-        listeners.set(method, list);
-      });
-    },
-    on(method, fn) {
-      const list = listeners.get(method) || [];
-      list.push(fn);
-      listeners.set(method, list);
-    },
-    close() {
-      try {
-        ws.close();
-      } catch {
-        /* ignore */
-      }
-    },
-  };
 }
 
 /**
@@ -381,14 +299,15 @@ async function main() {
     console.warn('[audit] No superuser credentials in env or .env.local; pages will redirect to /login.');
   }
 
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'lum-audit-'));
-  const port = 9333;
-  const child = spawn(
-    chrome,
-    [
+  // Keep the authenticated CDP traffic on pipes inherited by this Chrome process.
+  const browser = await puppeteer.launch({
+    executablePath: chrome,
+    pipe: true,
+    protocol: 'cdp',
+    timeout: 15000,
+    ignoreDefaultArgs: true,
+    args: [
       '--headless=new',
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${profile}`,
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-gpu',
@@ -397,27 +316,11 @@ async function main() {
       '--hide-scrollbars',
       'about:blank',
     ],
-    { stdio: 'ignore', windowsHide: true }
-  );
-
-  const cleanup = () => {
-    try {
-      child.kill();
-    } catch {
-      /* ignore */
-    }
-    try {
-      fs.rmSync(profile, { recursive: true, force: true });
-    } catch {
-      /* ignore */
-    }
-  };
+  });
 
   try {
-    await waitFor(`http://127.0.0.1:${port}/json/version`, 15000);
-    const target = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' }).then((r) => r.json());
-    const cdp = connect(target.webSocketDebuggerUrl);
-    await cdp.ready;
+    const page = await browser.newPage();
+    const cdp = await page.createCDPSession();
 
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
@@ -464,7 +367,7 @@ async function main() {
           mobile: width < 768,
         });
 
-        const loaded = cdp.once('Page.loadEventFired');
+        const loaded = new Promise((resolve) => cdp.once('Page.loadEventFired', resolve));
         await cdp.send('Page.navigate', { url: `${BASE}${route}` });
         await Promise.race([loaded, new Promise((r) => setTimeout(r, 25000))]);
         await new Promise((r) => setTimeout(r, 1400));
@@ -538,8 +441,6 @@ async function main() {
       }
     }
 
-    cdp.close();
-
     const failed = results.filter((r) => r.failed);
     const report = {
       base: BASE,
@@ -603,7 +504,7 @@ async function main() {
     console.log(`[audit] detail written to ${path.relative(ROOT, JSON_OUT)}`);
     process.exitCode = failed.length > 0 ? 1 : 0;
   } finally {
-    cleanup();
+    await browser.close();
   }
 }
 
