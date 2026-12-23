@@ -218,6 +218,46 @@ async function main(): Promise<void> {
         else await test(name, run);
     }
 
+    await test('loyalty balances and ledger writes require customer update authority', async () => {
+        const customer = pbId((await create('customers', await minimalRecord('customers', A))).data.id);
+        const accountBody = { customer, account_email: A, current_balance: 25, total_points_earned: 25 };
+        const writers = ['owner', 'admin', 'manager', 'staff'];
+        for (const persona of [...writers, 'custom', ...NON_WRITERS]) {
+            const token = tokens[persona];
+            const mayWrite = writers.includes(persona);
+            const seed = await create('loyalty_accounts', accountBody);
+            const account = pbId(seed.data.id);
+            const ledgerBody = { account, account_email: A, type: 'adjust', points: 5, balance_after: 30 };
+            const entry = pbId((await create('loyalty_transactions', ledgerBody)).data.id);
+            const read = (collection: string, id: string, token: string) => api(recordPath(collection, id), { token });
+            const patch = (collection: string, id: string, body: unknown) =>
+                api(recordPath(collection, id), { method: 'PATCH', token, body });
+            const deleteWithRole = (collection: string, id: string) =>
+                api(recordPath(collection, id), { method: 'DELETE', token });
+
+            assert.equal(ok(await read('loyalty_accounts', account, token)), persona !== 'adminB', `${persona} account read`);
+            assert.equal(ok(await read('loyalty_transactions', entry, token)), persona !== 'adminB', `${persona} ledger read`);
+            const created = await create('loyalty_accounts', accountBody, token);
+            const updated = await patch('loyalty_accounts', account, { 'current_balance+': 5, 'total_points_earned+': 5 });
+            const recorded = await create('loyalty_transactions', ledgerBody, token);
+            const edited = await patch('loyalty_transactions', entry, { description: 'Adjustment' });
+            const deleted = await deleteWithRole('loyalty_transactions', entry);
+            for (const [operation, reply] of Object.entries({ created, updated, recorded, edited, deleted })) {
+                assert.equal(ok(reply), mayWrite, `${persona} ${operation} returned ${reply.status}`);
+            }
+            const persisted = await read('loyalty_accounts', account, superuser);
+            assert.equal(persisted.data.current_balance, mayWrite ? 30 : 25, `${persona} balance`);
+            assert.equal(persisted.data.total_points_earned, mayWrite ? 30 : 25, `${persona} lifetime earned`);
+            // Remove ledger references so they cannot mask an authorization result.
+            if (ok(recorded)) await remove('loyalty_transactions', pbId(recorded.data.id));
+            if (!ok(deleted)) await remove('loyalty_transactions', entry);
+            assert.equal(ok(await deleteWithRole('loyalty_accounts', account)), mayWrite, `${persona} account delete`);
+            if (ok(created)) await remove('loyalty_accounts', pbId(created.data.id));
+            await remove('loyalty_accounts', account);
+        }
+        await remove('customers', customer);
+    });
+
     // activity_logs are claim markers that staff delete, so only update/delete are restricted.
     await test('activity_logs: any tenant member creates, only writers update and delete', async () => {
         for (const persona of [...WRITERS, ...NON_WRITERS]) {
