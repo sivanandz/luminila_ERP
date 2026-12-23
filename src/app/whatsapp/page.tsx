@@ -2879,12 +2879,13 @@ _Your order will be confirmed and processed immediately upon successful payment.
             // WA-6: await the read. The old shape reset the busy state in
             // `finally` before `onload` ran, so a queued upload was invisible and
             // the same file could be sent twice.
-            const base64 = await new Promise<string>((resolve, reject) => {
+            const dataUri = await new Promise<string>((resolve, reject) => {
                 const reader = new FileReader();
-                reader.onload = () => resolve(String(reader.result || "").split(',')[1] || "");
+                reader.onload = () => resolve(String(reader.result || ""));
                 reader.onerror = () => reject(reader.error || new Error("Could not read the attachment"));
                 reader.readAsDataURL(attachmentFile);
             });
+            const base64 = dataUri.split(',')[1] || "";
             let success = false;
             const isImage = attachmentFile.type.startsWith('image/');
             const isVideo = attachmentFile.type.startsWith('video/');
@@ -2902,7 +2903,7 @@ _Your order will be confirmed and processed immediately upon successful payment.
                 // Native video bubble, not a document chip
                 success = await whatsappManager.sendVideo(
                     selectedChat,
-                    base64,
+                    dataUri,
                     attachmentFile.name,
                     replyText || undefined
                 );
@@ -2917,7 +2918,7 @@ _Your order will be confirmed and processed immediately upon successful payment.
             } else {
                 success = await whatsappManager.sendFile(
                     selectedChat,
-                    base64,
+                    dataUri,
                     attachmentFile.name,
                     replyText || undefined
                 );
