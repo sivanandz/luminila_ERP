@@ -3,6 +3,7 @@ import { verifyOtp } from "@/lib/otp-store";
 import { isCustomerTokenConfigured, signCustomerToken } from "@/lib/customer-token";
 import { createTenantClient, sanitizeFilter } from "@/lib/pocketbase";
 import { getStorefrontBinding, resolvePublicStorefrontTenant } from "@/lib/storefront";
+import { matchesStorefrontPhone } from "@/lib/storefront-phone";
 import { recordConsentEvent } from "@/lib/consent-ledger";
 
 const CORS_HEADERS = {
@@ -23,7 +24,8 @@ export async function POST(req: Request) {
         const customerName = (body.name || "").trim();
 
         const cleanDigits = rawPhone.replace(/\D/g, "");
-        if (!cleanDigits || cleanDigits.length < 10) {
+        const phone10 = cleanDigits.slice(-10);
+        if (!/^[6-9]\d{9}$/.test(phone10)) {
             return NextResponse.json(
                 { success: false, error: "Invalid phone number." },
                 { status: 400, headers: CORS_HEADERS }
@@ -53,7 +55,7 @@ export async function POST(req: Request) {
         const { boundAdminEmail } = await getStorefrontBinding(publicTenant);
 
         // 2. Verify the code with attempts protection
-        const check = await verifyOtp(cleanDigits, otp, boundAdminEmail);
+        const check = await verifyOtp(phone10, otp, boundAdminEmail);
         if (!check.valid) {
             return NextResponse.json(
                 { success: false, error: check.reason || "Invalid or expired OTP." },
@@ -77,24 +79,29 @@ export async function POST(req: Request) {
             pincode?: string;
             loyalty_points?: number;
         }
-        let customerRecord: CustomerOtpRecord | null = null;
-        const phoneSuffix = cleanDigits.slice(-10);
-
+        const customers = client.collection("customers");
+        // Use LIKE only to retrieve candidates, including formatted legacy
+        // phones. A matching digit sequence is not proof of identity.
+        const pattern = `%${phone10.split("").join("%")}%`;
+        let customerRecord: CustomerOtpRecord | undefined;
         try {
-            customerRecord = await client.collection("customers").getFirstListItem(
-                `phone ~ "${sanitizeFilter(phoneSuffix)}" && account_email = "${sanitizeFilter(boundAdminEmail)}"`
+            const candidates = await customers.getFullList<CustomerOtpRecord>({
+                filter: `phone ~ "${pattern}" && account_email = "${sanitizeFilter(boundAdminEmail)}"`,
+            });
+            customerRecord = candidates.find((candidate) => matchesStorefrontPhone(candidate.phone, phone10));
+        } catch (err) {
+            console.error("[Verify OTP] Could not look up customer:", err);
+            return NextResponse.json(
+                { success: false, error: "Could not complete sign in. Please try again." },
+                { status: 503, headers: CORS_HEADERS }
             );
-        } catch {
-            // Customer does not exist yet for this tenant
         }
 
         if (!customerRecord) {
             try {
-                customerRecord = await client.collection("customers").create({
-                    name: customerName || `Client ${phoneSuffix.slice(-4)}`,
-                    // Canonical form; OTP and POS paths both dedupe on the last
-                    // ten digits, but the stored value should be consistent (CRM-06).
-                    phone: `+91${phoneSuffix}`,
+                customerRecord = await customers.create({
+                    name: customerName || `Client ${phone10.slice(-4)}`,
+                    phone: `+91${phone10}`,
                     customer_type: "retail",
                     source: "website_otp",
                     account_email: boundAdminEmail,
@@ -113,13 +120,13 @@ export async function POST(req: Request) {
         } else if (customerName && customerRecord.name?.startsWith("Client ")) {
             // Update customer name if provided
             try {
-                customerRecord = await client.collection("customers").update(customerRecord.id, {
+                customerRecord = await customers.update(customerRecord.id, {
                     name: customerName,
                 });
             } catch {}
         }
 
-        if (!customerRecord) {
+        if (!customerRecord || !matchesStorefrontPhone(customerRecord.phone, phone10)) {
             return NextResponse.json(
                 { success: false, error: "Could not complete sign in. Please try again." },
                 { status: 500, headers: CORS_HEADERS }
@@ -131,7 +138,7 @@ export async function POST(req: Request) {
         // decision made on the storefront/checkout.
         await recordConsentEvent(client, {
             customerId: customerRecord.id,
-            phone: cleanDigits,
+            phone: phone10,
             channel: "storefront",
             purpose: "transactional",
             granted: true,
@@ -139,7 +146,7 @@ export async function POST(req: Request) {
         });
         await recordConsentEvent(client, {
             customerId: customerRecord.id,
-            phone: cleanDigits,
+            phone: phone10,
             channel: "storefront",
             purpose: "whatsapp_service",
             granted: true,
@@ -157,7 +164,7 @@ export async function POST(req: Request) {
 
         const token = signCustomerToken({
             id: customerRecord.id,
-            phone: phoneSuffix,
+            phone: phone10,
             tenant: boundAdminEmail,
             exp: Date.now() + 30 * 24 * 60 * 60 * 1000, // 30 days
         });
@@ -169,7 +176,7 @@ export async function POST(req: Request) {
                 customer: {
                     id: customerRecord.id,
                     name: customerRecord.name,
-                    phone: customerRecord.phone || cleanDigits,
+                    phone: customerRecord.phone,
                     email: customerRecord.email || "",
                     address: customerRecord.address || customerRecord.shipping_address || "",
                     city: customerRecord.city || "",
