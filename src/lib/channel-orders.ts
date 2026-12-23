@@ -16,6 +16,7 @@ import type PocketBase from 'pocketbase';
 import { ClientResponseError } from 'pocketbase';
 import { allocateDiscountPaise, splitInclusiveLine, toPaise } from './invoice-math';
 import { GST_RATES } from './gst';
+import { matchesStorefrontPhone } from './storefront-phone';
 
 /** True only when the lookup found nothing (a 404), not on transient errors. */
 function isNotFoundError(err: unknown): boolean {
@@ -34,6 +35,7 @@ export interface ChannelCustomerInput {
     stateCode?: string;
     pincode?: string;
     source: string;
+    verifiedCustomerId?: string;
     marketingConsent?: boolean;
     /** B2B buyer identity (A3/A4). */
     gstin?: string;
@@ -87,7 +89,13 @@ export async function upsertChannelCustomer(
         billing_address?: string;
     } | null = null;
 
-    if (suffix.length === 10) {
+    if (input.verifiedCustomerId) {
+        const verified = await client.collection('customers').getOne(input.verifiedCustomerId);
+        if (verified.account_email !== input.tenantEmail || !matchesStorefrontPhone(verified.phone, input.phone)) {
+            throw new Error('The customer session no longer matches this profile.');
+        }
+        existing = verified;
+    } else if (suffix.length === 10) {
         // Only "no such customer" may proceed to a create; a failed lookup was
         // read as "new customer" and created duplicates (ORD-14).
         try {

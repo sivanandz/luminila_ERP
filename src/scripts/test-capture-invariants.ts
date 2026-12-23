@@ -120,6 +120,19 @@ async function main() {
         return { status: res.status, json: (await res.json()) as OrderResponse };
     };
 
+    const coupon = await su.collection('discounts').create({
+        account_email: TENANT,
+        code: 'INV' + RUN_ID,
+        type: 'fixed',
+        discount_type: 'fixed',
+        value: 49,
+        is_active: true,
+        min_items: 2,
+        applies_to: 'customer_type',
+        applies_to_ids: ['retail'],
+        per_customer_limit: 1,
+    });
+
     const items = [{ productId: product.id, sku, name: product.name as string, price: 1200, quantity: 2 }];
     const additionalOrderIds: string[] = [];
     const base = {
@@ -132,7 +145,7 @@ async function main() {
         pincode: '600001',
         items,
         total: 1298, // client quote; the server total is authoritative
-        couponCode: 'MYCART49',
+        couponCode: coupon.code,
         paymentMethod: 'razorpay_online' as const,
         shippingCharges: 99,
         marketingConsent: true,
@@ -179,13 +192,22 @@ async function main() {
         consentRows.some((row) => row.purpose === 'marketing' && row.granted === true)
     );
 
-    const second = await submit({ ...base, idempotencyKey: `ORD-INVTEST-${RUN_ID}-1` });
+    check('eligible checkout gets the persisted coupon', Number(orderRow.discount_total) === 49);
+    const second = await submit({ ...base, couponCode: 'MYCART49', idempotencyKey: `ORD-INVTEST-${RUN_ID}-1` });
     check('duplicate returns same order id', second.json.orderId === orderId, second.json.orderId);
     check('duplicate flagged duplicate=true', second.json.duplicate === true);
     const itemsCount2 = await su.collection('sales_order_items').getList(1, 1, {
         filter: su.filter('order = {:id}', { id: orderId }),
     });
     check('I-05 duplicate wrote zero new item rows', itemsCount2.totalItems === itemsCount1.totalItems);
+
+    const uses = await su.collection('discount_usage').getFullList({
+        filter: su.filter('order = {:id}', { id: orderId }),
+    });
+    check('coupon retry leaves one redemption for the verified customer',
+        uses.length === 1 && uses[0].discount === coupon.id && uses[0].customer === customer.id);
+    check('coupon retry does not increase the counter',
+        (await su.collection('discounts').getOne(coupon.id)).used_count === 1);
 
     // --- I-09: the item's variant is set and belongs to the line's product.
     console.log('\n=== I-09 variant persisted and consistent ===');
@@ -276,6 +298,7 @@ async function main() {
     check('A4 buyer company captured', b2bRow?.buyer_company === 'Invariant Traders Pvt Ltd', String(b2bRow?.buyer_company));
     check('A4 place of supply follows billing state', b2bRow?.place_of_supply === '27', String(b2bRow?.place_of_supply));
     check('A4 billing address stored separately', String(b2bRow?.billing_address || '').includes('Mumbai'), String(b2bRow?.billing_address));
+    check('a new checkout cannot exceed the customer coupon cap', b2bRow?.discount_total === 0);
     additionalOrderIds.push(b2bOrderId);
 
     const badGstin = await submit({
@@ -289,6 +312,8 @@ async function main() {
 
     // --- Cleanup: remove the fixture tree so repeat runs stay clean.
     try {
+        for (const use of uses) await su.collection('discount_usage').delete(use.id);
+        await su.collection('discounts').delete(coupon.id);
         const allOrderIds = [orderId, ...additionalOrderIds].filter(Boolean);
         for (const id of allOrderIds) {
             const rows = await su.collection('sales_order_items').getFullList({

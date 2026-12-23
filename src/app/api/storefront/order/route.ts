@@ -4,6 +4,7 @@ import { createTenantClient, sanitizeFilter } from "@/lib/pocketbase";
 import { resolveOrderTenant } from "@/lib/storefront";
 import { verifyCustomerToken } from "@/lib/customer-token";
 import { extractBearer } from "@/lib/api-auth";
+import { matchesStorefrontPhone } from "@/lib/storefront-phone";
 import {
     upsertChannelCustomer,
     applyPurchaseAggregates,
@@ -41,6 +42,8 @@ import {
     fetchGatewayPayment,
 } from "@/lib/razorpay-orders";
 import { settleCapturedOrder } from "@/lib/razorpay-webhook-handler";
+
+const COUPON_ENDPOINT = "/api/luminila/storefront/coupon";
 
 // Rate limiter: max 5 new orders per 10 minutes per clean phone number.
 // Retried/idempotent submissions are checked AFTER the idempotency lookup, so a
@@ -331,10 +334,7 @@ export async function POST(req: Request) {
         }
         const tenant = orderTenant.tenant;
 
-        if (
-            customerSession.phone &&
-            cleanPhoneDigits.slice(-10) !== customerSession.phone.slice(-10)
-        ) {
+        if (!matchesStorefrontPhone(body.customerPhone, customerSession.phone)) {
             return NextResponse.json(
                 { success: false, error: "The order phone number does not match the verified number." },
                 { status: 403, headers: CORS_HEADERS }
@@ -440,6 +440,30 @@ export async function POST(req: Request) {
             const buyerStateCode = buyerGstin && billingStateCode ? billingStateCode : shippingStateCode;
             const placeOfSupply = buyerStateCode;
 
+            const cancelIntake = async (orderId: string, discount: number) => {
+                if (discount > 0) {
+                    await client.send(COUPON_ENDPOINT, {
+                        method: "POST", body: { action: "cancel", tenant: boundAdminEmail, orderId },
+                    });
+                } else {
+                    await client.collection("sales_orders").update(orderId, { status: "cancelled" });
+                }
+            };
+
+            const linkGateway = async (orderId: string, discount: number, gatewayOrderId: string) => {
+                if (discount > 0) {
+                    const linked = await client.send<{ gatewayOrderId: string }>(COUPON_ENDPOINT, {
+                        method: "POST",
+                        body: { action: "link_gateway", tenant: boundAdminEmail, orderId, gatewayOrderId },
+                    });
+                    return linked.gatewayOrderId;
+                }
+                await client.collection("sales_orders").update(orderId, {
+                    gateway: "razorpay", gateway_order_id: gatewayOrderId, payment_method: body.paymentMethod,
+                });
+                return gatewayOrderId;
+            };
+
             let existing;
             try {
                 existing = await findExistingChannelOrder(client, txnId, boundAdminEmail, cleanPhoneDigits);
@@ -495,46 +519,8 @@ export async function POST(req: Request) {
                         { status: 409, headers: CORS_HEADERS }
                     );
                 }
-                // C2 (SW-06 residual): the coupon counter/usage writes run after
-                // the order commits on the fresh path; a transient failure there
-                // returned 503 and this replay used to answer `duplicate:true`
-                // without ever completing them — a usage-capped coupon could be
-                // redeemed past its cap. The usage row is the idempotency key:
-                // create it if missing, bumping the counter exactly once with it
-                // (the fresh path writes counter-then-usage, so a counter-only
-                // success can drift used_count by +1; bounded and auditable).
-                if (body.couponCode && typeof body.couponCode === "string" && body.couponCode.trim()) {
-                    const existingDiscount = Number((existing as { discount_total?: number }).discount_total || 0);
-                    if (existingDiscount > 0) {
-                        const repairCode = body.couponCode.trim().toUpperCase();
-                        try {
-                            const usages = await client.collection("discount_usage").getFullList({
-                                filter: `order = "${sanitizeFilter(existing.id)}"`,
-                            });
-                            if (usages.length === 0) {
-                                const discountRec = await client.collection("discounts").getFirstListItem(
-                                    `code = "${sanitizeFilter(repairCode)}" && account_email = "${sanitizeFilter(boundAdminEmail)}"`
-                                ).catch(() => null);
-                                if (discountRec) {
-                                    await client.collection("discounts").update(discountRec.id, { "used_count+": 1 });
-                                    await client.collection("discount_usage").create({
-                                        account_email: boundAdminEmail,
-                                        discount: discountRec.id,
-                                        discount_amount: existingDiscount,
-                                        amount_saved: existingDiscount,
-                                        order_value: Number((existing as { subtotal?: number }).subtotal || 0),
-                                        order: existing.id,
-                                    });
-                                }
-                            }
-                        } catch (repairErr) {
-                            // Best-effort: the replay still honours the
-                            // idempotency contract; the next retry attempts the
-                            // repair again.
-                            console.error("[Storefront Order] coupon usage repair failed:", repairErr);
-                        }
-                    }
-                }
+                // Coupon usage is committed with the order. Replays never
+                // derive a new redemption from the incoming coupon code.
                 // A retried prepare request must return the same gateway order,
                 // not create a second one (CO-05 idempotency).
                 if (body.paymentMethod === "razorpay_online" && body.prepareGateway) {
@@ -568,17 +554,11 @@ export async function POST(req: Request) {
                     if (gw.configured && gw.orderId) {
                         // H-45: never hand the browser a gateway order the DB
                         // never recorded — confirm would then 409 forever.
+                        let linkedGatewayId;
                         try {
-                            await client
-                                .collection("sales_orders")
-                                .update(existing.id, {
-                                    gateway: "razorpay",
-                                    gateway_order_id: gw.orderId,
-                                    payment_method: body.paymentMethod,
-                                });
+                            linkedGatewayId = await linkGateway(existing.id, Number(row.discount_total) || 0, gw.orderId);
                         } catch {
-                            await client.collection("sales_orders")
-                                .update(existing.id, { status: "cancelled" }).catch(() => {});
+                            await cancelIntake(existing.id, Number(row.discount_total) || 0);
                             return NextResponse.json(
                                 { success: false, error: "Could not record the payment order. Please try again." },
                                 { status: 503, headers: CORS_HEADERS }
@@ -591,7 +571,7 @@ export async function POST(req: Request) {
                                 txnId,
                                 duplicate: true,
                                 gateway: {
-                                    orderId: gw.orderId,
+                                    orderId: linkedGatewayId,
                                     amountPaise: gw.amountPaise,
                                     currency: gw.currency,
                                     keyId: gw.keyId,
@@ -621,7 +601,8 @@ export async function POST(req: Request) {
             const customer = await upsertChannelCustomer(client, {
                 tenantEmail: boundAdminEmail,
                 name: body.customerName,
-                phone: cleanPhoneDigits,
+                phone: customerSession.phone,
+                verifiedCustomerId: customerSession.id,
                 email: body.customerEmail,
                 address: body.shippingAddress,
                 city: body.city,
@@ -791,63 +772,24 @@ export async function POST(req: Request) {
                 );
             }
 
-            // Server-side discount calculation: recompute from verifiedSubtotal and active discounts
-            let verifiedDiscount = 0;
-            let appliedDiscountId = '';
-            if (body.couponCode && typeof body.couponCode === "string" && body.couponCode.trim()) {
-                const code = body.couponCode.trim().toUpperCase();
-                const discountRec = await client.collection("discounts").getFirstListItem(
-                    `code = "${sanitizeFilter(code)}" && is_active = true && account_email = "${sanitizeFilter(boundAdminEmail)}"`
-                ).catch(() => null);
-
-                if (discountRec) {
-                    // A coupon is only valid inside its window, above its
-                    // minimum and below its usage cap (SF-18).
-                    const nowMs = Date.now();
-                    const validFromRaw = discountRec.valid_from || discountRec.start_date;
-                    const validUntilRaw = discountRec.valid_until || discountRec.end_date;
-                    const startsOk = !validFromRaw || new Date(validFromRaw).getTime() <= nowMs;
-                    const endsOk = !validUntilRaw || new Date(validUntilRaw).getTime() >= nowMs;
-                    const minOrder = Number(
-                        discountRec.min_order_value ?? discountRec.min_purchase ?? 0
-                    );
-                    const usageLimit = Number(discountRec.usage_limit ?? discountRec.max_uses ?? 0);
-                    const usedCount = Number(discountRec.used_count || 0);
-                    const usageOk = usageLimit <= 0 || usedCount < usageLimit;
-                    const minOk = !Number.isFinite(minOrder) || minOrder <= calculatedSubtotal;
-
-                    if (startsOk && endsOk && usageOk && minOk) {
-                        const discVal = Number(discountRec.value) || 0;
-                        const discType = discountRec.discount_type || (discountRec as { type?: string }).type || "percentage";
-                        if (discType === "percentage") {
-                            verifiedDiscount = Math.round((calculatedSubtotal * discVal) / 100);
-                            if (discountRec.max_discount && verifiedDiscount > Number(discountRec.max_discount)) {
-                                verifiedDiscount = Number(discountRec.max_discount);
-                            }
-                        } else {
-                            verifiedDiscount = discVal;
-                        }
-                        appliedDiscountId = String(discountRec.id || '');
-                    }
-                } else if (code === "FESTIVE10" || code === "MYCART49") {
-                    // SF-4: the built-in codes apply only while the store has no
-                    // row for them. A deactivated DB row must DISABLE the code —
-                    // the active-only lookup above hid it and fell through here.
-                    const defined = await client.collection("discounts").getFirstListItem(
-                        `code = "${sanitizeFilter(code)}" && account_email = "${sanitizeFilter(boundAdminEmail)}"`
-                    ).catch(() => null);
-                    if (!defined && code === "FESTIVE10" && calculatedSubtotal >= 1499) {
-                        // Server port of the storefront UI rule (P0-6): minimum
-                        // cart ₹1,499, then flat 10%. No unbounded fallback.
-                        verifiedDiscount = Math.round(calculatedSubtotal * 0.10);
-                    } else if (!defined && code === "MYCART49" && calculatedSubtotal >= 799) {
-                        // Server port of the client-only coupon (§12.9 P0-6):
-                        // minimum cart ₹799, flat ₹49.
-                        verifiedDiscount = 49;
-                    }
-                }
-            }
-            verifiedDiscount = Math.max(0, Math.min(calculatedSubtotal, verifiedDiscount));
+            const couponCode = typeof body.couponCode === "string" ? body.couponCode.trim().toUpperCase() : "";
+            const couponContext = {
+                tenant: boundAdminEmail,
+                code: couponCode,
+                customerId,
+                phone: customerSession.phone,
+            };
+            const quote = couponCode
+                ? await client.send<{ discountId: string; amount: number }>(COUPON_ENDPOINT, {
+                    method: "POST",
+                    body: {
+                        action: "quote",
+                        ...couponContext,
+                        lines: validatedItems.map((item) => ({ quantity: item.quantity, unit_price: item.price })),
+                    },
+                })
+                : { discountId: "", amount: 0 };
+            const verifiedDiscount = quote.amount;
 
             // W-11: shipping and COD fees are server-owned. Derive them from the
             // verified subtotal and payment method using the storefront's
@@ -920,52 +862,104 @@ export async function POST(req: Request) {
                 })),
                 Number(body.total ?? (body as { subtotal?: number }).subtotal ?? 0)
             );
-            let salesOrder;
-            try {
-                salesOrder = await client.collection("sales_orders").create({
-                    order_number: txnId,
-                    order_type: "sales_order",
-                    customer: customerId,
-                    customer_name: body.customerName,
-                    customer_phone: cleanPhoneDigits,
-                    customer_email: body.customerEmail || "",
-                    billing_address: billingAddressLineRaw || shippingAddressLine,
-                    shipping_address: shippingAddressLine,
-                    order_date: new Date().toISOString(),
-                    status: orderStatus,
-                    subtotal: calculatedSubtotal,
-                    discount_total: verifiedDiscount,
-                    shipping_charges: shippingCharges,
-                    tax_total: tax.taxTotal,
-                    total: calculatedTotal,
-                    payment_status: paymentStatus,
-                    payment_method: body.paymentMethod,
-                    buyer_state_code: buyerStateCode,
-                    place_of_supply: placeOfSupply,
-                    buyer_gstin: buyerGstin,
-                    buyer_company: buyerCompany,
-                    campaign: campaignName,
-                    capture_source: "storefront",
-                    gateway: body.paymentMethod === "razorpay_online" ? "razorpay" : "",
-                    // Never trust a client-supplied payment id at intake (audit
-                    // N-C3): stamping someone else's id here made the confirm
-                    // endpoint's global replay check 409 the legitimate
-                    // settlement. Settlement writes the verified id.
-                    gateway_payment_id: "",
-                    account_email: boundAdminEmail,
-                    internal_notes: `Storefront Web Order [${body.paymentMethod.toUpperCase()} | Domain: ${boundDomain} | Admin: ${boundAdminEmail}]. Courier: ${
-                        body.assignedCourier || "Smart Routing"
-                    }. Coupon: ${body.couponCode || "None"}. Txn: ${body.razorpayPaymentId || "N/A"}. Campaign: ${
-                        body.campaign || "direct"
-                    }. Marketing consent: ${body.marketingConsent ? "yes" : "no"}. GST ${tax.blendedRate}% inclusive, taxable ₹${tax.taxableValue.toFixed(2)}. ${cartHashMarker(orderCartHash)}`,
-                    notes: `Storefront Web Order ${txnId}`,
+            const orderData = {
+                order_number: txnId,
+                order_type: "sales_order",
+                customer: customerId,
+                customer_name: body.customerName,
+                customer_phone: cleanPhoneDigits,
+                customer_email: body.customerEmail || "",
+                billing_address: billingAddressLineRaw || shippingAddressLine,
+                shipping_address: shippingAddressLine,
+                order_date: new Date().toISOString(),
+                status: orderStatus,
+                subtotal: calculatedSubtotal,
+                discount_total: verifiedDiscount,
+                shipping_charges: shippingCharges,
+                tax_total: tax.taxTotal,
+                total: calculatedTotal,
+                payment_status: paymentStatus,
+                payment_method: body.paymentMethod,
+                buyer_state_code: buyerStateCode,
+                place_of_supply: placeOfSupply,
+                buyer_gstin: buyerGstin,
+                buyer_company: buyerCompany,
+                campaign: campaignName,
+                capture_source: "storefront",
+                gateway: body.paymentMethod === "razorpay_online" ? "razorpay" : "",
+                // Never trust a client-supplied payment id at intake (audit
+                // N-C3): stamping someone else's id here made the confirm
+                // endpoint's global replay check 409 the legitimate
+                // settlement. Settlement writes the verified id.
+                gateway_payment_id: "",
+                account_email: boundAdminEmail,
+                internal_notes: `Storefront Web Order [${body.paymentMethod.toUpperCase()} | Domain: ${boundDomain} | Admin: ${boundAdminEmail}]. Courier: ${
+                    body.assignedCourier || "Smart Routing"
+                }. Coupon: ${body.couponCode || "None"}. Txn: ${body.razorpayPaymentId || "N/A"}. Campaign: ${
+                    body.campaign || "direct"
+                }. Marketing consent: ${body.marketingConsent ? "yes" : "no"}. GST ${tax.blendedRate}% inclusive, taxable ₹${tax.taxableValue.toFixed(2)}. ${cartHashMarker(orderCartHash)}`,
+                notes: `Storefront Web Order ${txnId}`,
+            };
+            const prepareLines = async () => {
+                // Resolve variant relations first (cost receipts are variant-keyed).
+                for (const item of validatedItems) {
+                    if (!item.variantId) {
+                        item.variantId = await resolveVariantForProduct(client, item.productId, undefined, boundAdminEmail);
+                    }
+                }
+
+                // Cost snapshot per line (analytics COGS); non-fatal on failure.
+                const { resolveUnitCostMap } = await import("@/lib/item-cost");
+                const unitCosts = await resolveUnitCostMap(
+                    client,
+                    boundAdminEmail,
+                    validatedItems.map((item) => ({ variantId: item.variantId, productId: item.productId }))
+                ).catch((e) => {
+                    console.warn("[Storefront Order] unit-cost resolution failed:", e);
+                    return new Map<string, number>();
                 });
+
+                return validatedItems.map((item) => ({
+                    product: item.productId,
+                    variant: item.variantId,
+                    description: `${item.name} (${item.sku})`,
+                    quantity: item.quantity,
+                    unit_price: item.price,
+                    // Persist the rate so invoice generation knows the line
+                    // is GST-inclusive instead of adding 3% on top (ORD-05 / SF-17).
+                    tax_rate: item.taxRate ?? 0,
+                    unit_cost: unitCosts.get(item.variantId || item.productId) ?? null,
+                    total: item.price * item.quantity,
+                    account_email: boundAdminEmail,
+                }));
+            };
+            let salesOrder: { id: string };
+            try {
+                salesOrder = verifiedDiscount > 0
+                    ? await client.send<{ id: string }>(COUPON_ENDPOINT, {
+                        method: "POST",
+                        body: { action: "commit", ...couponContext, quote, order: orderData, lines: await prepareLines() },
+                    })
+                    : await client.collection("sales_orders").create(orderData);
             } catch (createErr: unknown) {
                 const errObj = createErr as {
-                    response?: { data?: { order_number?: { message?: string } } };
+                    response?: { code?: string; data?: { order_number?: { message?: string } } };
                     originalError?: { message?: string };
                     message?: string;
                 };
+                const conflict = errObj.response?.code;
+                if (conflict === "CHECKOUT_ALREADY_SUBMITTED" || conflict === "CHECKOUT_COUPON_CHANGED") {
+                    return NextResponse.json(
+                        {
+                            success: false,
+                            code: conflict,
+                            error: conflict === "CHECKOUT_COUPON_CHANGED"
+                                ? "The coupon is no longer available for this order. Review your checkout and try again."
+                                : "This checkout was already submitted. Retry to retrieve the existing order.",
+                        },
+                        { status: 409, headers: CORS_HEADERS }
+                    );
+                }
                 const msg = String(
                     errObj?.response?.data?.order_number?.message ||
                         errObj?.originalError?.message ||
@@ -1006,56 +1000,23 @@ export async function POST(req: Request) {
             // zero-line order. If a write still fails, cancel the header so an
             // order can never survive without its lines (CO-19).
             try {
-                // Resolve variant relations first (cost receipts are variant-keyed).
-                for (const item of validatedItems) {
-                    if (!item.variantId) {
-                        item.variantId = await resolveVariantForProduct(client, item.productId, undefined, boundAdminEmail);
+                if (!verifiedDiscount) {
+                    for (const line of await prepareLines()) {
+                        await client.collection("sales_order_items").create({ ...line, order: salesOrder.id });
                     }
-                }
-
-                // Cost snapshot per line (analytics COGS); non-fatal on failure.
-                const { resolveUnitCostMap } = await import("@/lib/item-cost");
-                const unitCosts = await resolveUnitCostMap(
-                    client,
-                    boundAdminEmail,
-                    validatedItems.map((item) => ({ variantId: item.variantId, productId: item.productId }))
-                ).catch((e) => {
-                    console.warn("[Storefront Order] unit-cost resolution failed:", e);
-                    return new Map<string, number>();
-                });
-
-                for (const item of validatedItems) {
-                    const variantId = item.variantId;
-                    await client.collection("sales_order_items").create({
-                        order: salesOrder.id,
-                        product: item.productId,
-                        variant: variantId,
-                        description: `${item.name} (${item.sku})`,
-                        quantity: item.quantity,
-                        unit_price: item.price,
-                        // Persist the rate so invoice generation knows the line
-                        // is GST-inclusive instead of adding 3% on top (ORD-05 / SF-17).
-                        tax_rate: item.taxRate ?? 0,
-                        unit_cost: unitCosts.get(variantId || item.productId || "") ?? null,
-                        total: item.price * item.quantity,
-                        account_email: boundAdminEmail,
+                    const createdItems = await client.collection("sales_order_items").getFullList({
+                        filter: `order = "${salesOrder.id}"`,
+                        fields: "id",
                     });
-                }
-                const createdItems = await client.collection("sales_order_items").getFullList({
-                    filter: `order = "${salesOrder.id}"`,
-                    fields: "id",
-                });
-                if (createdItems.length !== validatedItems.length) {
-                    throw new Error(
-                        `order item count mismatch: expected ${validatedItems.length}, found ${createdItems.length}`
-                    );
+                    if (createdItems.length !== validatedItems.length) {
+                        throw new Error(
+                            `order item count mismatch: expected ${validatedItems.length}, found ${createdItems.length}`
+                        );
+                    }
                 }
             } catch (itemErr) {
                 console.error("[Storefront Order] order item write failed:", itemErr);
-                await client
-                    .collection("sales_orders")
-                    .update(salesOrder.id, { status: "cancelled" })
-                    .catch(() => {});
+                await cancelIntake(salesOrder.id, verifiedDiscount);
                 return NextResponse.json(
                     {
                         success: false,
@@ -1063,32 +1024,6 @@ export async function POST(req: Request) {
                     },
                     { status: 500, headers: CORS_HEADERS }
                 );
-            }
-
-            // Count the coupon use only after the order and its lines exist, so
-            // a rolled-back checkout does not burn the code (SF-18).
-            // SW-06: never swallow these writes. A discount applied without its
-            // counter/usage row lets a usage-limited coupon be redeemed past its
-            // cap and breaks per-customer limits. Let failures reach the outer
-            // catch so the caller is told the checkout did not fully succeed.
-            //
-            // SF-4: this must run BEFORE the online prepare branch returns —
-            // online orders used to exit above without ever consuming a use, so
-            // a usage-capped coupon was unlimited through Razorpay.
-            if (appliedDiscountId) {
-                await client
-                    .collection("discounts")
-                    .update(appliedDiscountId, { "used_count+": 1 });
-                await client
-                    .collection("discount_usage")
-                    .create({
-                        account_email: boundAdminEmail,
-                        discount: appliedDiscountId,
-                        discount_amount: verifiedDiscount,
-                        amount_saved: verifiedDiscount,
-                        order_value: calculatedSubtotal,
-                        order: persistedOrderId,
-                    });
             }
 
             // Consent ledger (A30): placing the order records transactional
@@ -1128,7 +1063,7 @@ export async function POST(req: Request) {
                         notes: `Web checkout order ${txnId} [Domain: ${boundDomain}]`,
                     });
                 } catch (stockErr) {
-                    await client.collection("sales_orders").update(salesOrder.id, { status: "cancelled" }).catch(() => {});
+                    await cancelIntake(salesOrder.id, verifiedDiscount);
                     if (stockErr instanceof InsufficientStockError) {
                         return NextResponse.json(
                             { success: false, error: stockErr.message },
@@ -1177,8 +1112,7 @@ export async function POST(req: Request) {
                             accountEmail: boundAdminEmail,
                             notes: `Storefront order cancelled: sales mirror write failed (${txnId})`,
                         }).catch(() => {});
-                        await client.collection("sales_orders")
-                            .update(salesOrder.id, { status: "cancelled" }).catch(() => {});
+                        await cancelIntake(salesOrder.id, verifiedDiscount);
                         throw mirrorErr;
                     });
             }
@@ -1197,10 +1131,7 @@ export async function POST(req: Request) {
                     },
                 });
                 if (!gateway.configured || !gateway.orderId) {
-                    await client
-                        .collection("sales_orders")
-                        .update(salesOrder.id, { status: "cancelled" })
-                        .catch(() => {});
+                    await cancelIntake(salesOrder.id, verifiedDiscount);
                     return NextResponse.json(
                         {
                             success: false,
@@ -1211,17 +1142,11 @@ export async function POST(req: Request) {
                 }
                 // H-45: the gateway order id must be committed before the
                 // browser is allowed to charge against it.
+                let linkedGatewayId;
                 try {
-                    await client
-                        .collection("sales_orders")
-                        .update(salesOrder.id, {
-                            gateway: "razorpay",
-                            gateway_order_id: gateway.orderId,
-                            payment_method: body.paymentMethod,
-                        });
+                    linkedGatewayId = await linkGateway(salesOrder.id, verifiedDiscount, gateway.orderId);
                 } catch {
-                    await client.collection("sales_orders")
-                        .update(salesOrder.id, { status: "cancelled" }).catch(() => {});
+                    await cancelIntake(salesOrder.id, verifiedDiscount);
                     return NextResponse.json(
                         { success: false, error: "Could not record the payment order. Please try again." },
                         { status: 503, headers: CORS_HEADERS }
@@ -1233,7 +1158,7 @@ export async function POST(req: Request) {
                         orderId: salesOrder.id,
                         txnId,
                         gateway: {
-                            orderId: gateway.orderId,
+                            orderId: linkedGatewayId,
                             amountPaise: gateway.amountPaise,
                             currency: gateway.currency,
                             keyId: gateway.keyId,
