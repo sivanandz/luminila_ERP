@@ -273,6 +273,14 @@ const REAL_STORE_DEFAULTS: StoreSettings = {
     is_gst_registered: false,
 };
 
+// Only these legacy aliases and the invoice defaults below are read from flat
+// rows. Keep this allowlist aligned with the protected keys in PocketBase
+// migration 1795800000; unrelated KV records must never affect an invoice.
+const FLAT_INVOICE_ALIASES = new Set([
+    'storeName', 'address', 'city', 'state', 'pincode', 'phone', 'email', 'gstin',
+    'stateCode', 'pan', 'whatsappPhone', 'companyLogo', 'isGstRegistered',
+]);
+
 /**
  * Mutable accumulator used while merging localStorage blobs, PocketBase key/value
  * rows and camelCase legacy aliases into a StoreSettings result.
@@ -388,7 +396,7 @@ export async function getStoreSettings(db: typeof pb = pb): Promise<StoreSetting
 
             // Overlay individual keys if present
             records.forEach((row) => {
-                if (row.key.startsWith('store_settings_')) return;
+                if (!Object.hasOwn(REAL_STORE_DEFAULTS, row.key) && !FLAT_INVOICE_ALIASES.has(row.key)) return;
                 let val = row.value || '';
                 try {
                     if (typeof val === 'string' && (val.startsWith('"') || val.startsWith('{'))) {
