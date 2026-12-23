@@ -3655,6 +3655,13 @@ process.on('SIGTERM', () => process.emit('SIGINT'));
 
 // Start server
 server.listen(PORT, '127.0.0.1', () => {
+    // The unified dev launcher waits on this inherited child process channel.
+    // Standalone and desktop sidecars don't have an IPC channel.
+    if (process.env.WPP_DEV_LAUNCHER_IPC === '1' && process.connected) {
+        process.send('wpp-listening', () => {
+            if (process.connected) process.disconnect();
+        });
+    }
     console.log(`WPPConnect Sidecar running on http://127.0.0.1:${PORT}`);
     console.log('Health check: /health');
     console.log('API docs: /api/status');
