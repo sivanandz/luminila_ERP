@@ -121,19 +121,21 @@ async function main(): Promise<void> {
         api(`/api/collections/${collection}/records`, { method: 'POST', token, body });
     const remove = (collection: string, id: string) => api(recordPath(collection, id), { method: 'DELETE', token: superuser });
     const ensureUser = async (email: string, tenant: string): Promise<string> =>
-        (await findOne('users', `email="${email}"`)) ?? pbId((await create('users', { email, account_email: tenant, name: email, is_active: true, ...NEW_USER })).data.id);
+        (await findOne('users', `email="${email}"`)) ?? pbId((await create('users', { email, account_email: tenant, name: email, is_active: true, emailVisibility: true, ...NEW_USER })).data.id);
     /** `owner` is the tenant of a custom role, or '' for a system role. */
-    const ensureRole = async (name: string, owner: string): Promise<string> =>
-        (await findOne('roles', `name="${name}"`)) ?? pbId((await create('roles', { name, is_system: !owner, account_email: owner, permissions: {} })).data.id);
+    const ensureRole = async (name: string, owner: string, permissions = {}): Promise<string> =>
+        (await findOne('roles', `name="${name}"`)) ?? pbId((await create('roles', { name, is_system: !owner, account_email: owner, permissions })).data.id);
 
     const roleId: Record<string, string> = {};
     for (const name of [...SYSTEM_ROLES, 'Custom Clerk']) {
-        roleId[name] = await ensureRole(name, name === 'Custom Clerk' ? A : '');
+        roleId[name] = await ensureRole(name, name === 'Custom Clerk' ? A : '', name === 'Manager' ? { users: ['read'] } : {});
     }
 
     const tokens: Record<string, string> = {};
+    const userIds: Record<string, string> = {};
     for (const [persona, info] of Object.entries(PERSONAS)) {
         const userId = await ensureUser(info.email, info.tenant);
+        userIds[persona] = userId;
         if (info.role) await create('user_roles', { user: userId, role: roleId[info.role], account_email: info.tenant });
         tokens[persona] = String((await api(`/api/collections/users/impersonate/${userId}`, {
             method: 'POST', token: superuser, body: { duration: 3600 },
@@ -186,6 +188,62 @@ async function main(): Promise<void> {
     console.log('pb-rules');
     const snapshot = process.env.PB_RULES_SNAPSHOT === '1';
     const matrix: Record<string, Record<string, string>> = {};
+
+    if (!snapshot) {
+        const directory = '/api/collections/users/records';
+        const listedIds = async (token: string) => {
+            const reply = await api(directory, { token });
+            assert.equal(reply.status, 200);
+            return new Set(reply.data.items?.map((item) => item.id));
+        };
+
+        await test('users: directory reads require tenant membership and directory permission', async () => {
+            for (const persona of ['owner', 'admin', 'manager', 'staff', 'custom', 'viewer', 'norole', 'adminB']) {
+                const token = tokens[persona];
+                const ids = await listedIds(token);
+                assert.ok(ids.has(userIds[persona]), `${persona} cannot list their own record`);
+                assert.equal((await api(recordPath('users', userIds[persona]), { token })).status, 200, persona);
+                const canReadDirectory = ['admin', 'manager'].includes(persona);
+                assert.equal(ids.has(userIds.adminB), persona === 'adminB', persona);
+                if (persona !== 'owner') {
+                    assert.equal(ids.has(userIds.owner), canReadDirectory, persona);
+                    const peer = await api(recordPath('users', userIds.owner), { token });
+                    assert.equal(peer.status, canReadDirectory ? 200 : 404, persona);
+                    if (canReadDirectory) assert.equal(peer.data.email, A);
+                } else {
+                    assert.deepEqual(ids, new Set([userIds.owner]));
+                }
+                if (persona !== 'adminB') {
+                    assert.equal((await api(recordPath('users', userIds.adminB), { token })).status, 404, persona);
+                }
+            }
+            assert.deepEqual(await listedIds(''), new Set());
+        });
+
+        await test('users: custom reader grants use exact actions and current tenant role assignments', async () => {
+            const token = tokens.staff;
+            const peerPath = recordPath('users', userIds.owner);
+            const localRole = await ensureRole('Directory reader', A, { users: ['update', 'read'] });
+            const foreignRole = await ensureRole('Foreign directory reader', B, { users: ['read'] });
+            for (const [role, tenant] of [[foreignRole, A], [localRole, B], [localRole, A]]) {
+                const link = pbId((await create('user_roles', { user: userIds.staff, role, account_email: tenant })).data.id);
+                try {
+                    const allowed = role === localRole && tenant === A;
+                    assert.equal((await listedIds(token)).has(userIds.owner), allowed);
+                    assert.equal((await api(peerPath, { token })).status, allowed ? 200 : 404);
+                    if (allowed) {
+                        const updated = await api(recordPath('roles', role), {
+                            method: 'PATCH', token: superuser, body: { permissions: { users: ['read-all'], settings: ['read'] } },
+                        });
+                        assert.equal(updated.status, 200);
+                        assert.equal((await api(peerPath, { token })).status, 404);
+                    }
+                } finally {
+                    await remove('user_roles', link);
+                }
+            }
+        });
+    }
 
     for (const collection of WRITER_COLLECTIONS) {
         const name = `${collection}: only owner / Admin / Manager / Staff / custom roles may write`;
