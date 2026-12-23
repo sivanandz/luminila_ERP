@@ -298,6 +298,43 @@ async function main(): Promise<void> {
         assert.equal(ok(rekeyed), false, `a Viewer re-keyed its row to gateway_secrets (${rekeyed.status})`);
     });
 
+    await test('store_settings: financial rows require the tenant owner or Admin', async () => {
+        const ordinary = await create('store_settings', {
+            key: 'storeXsettingsYordinary', category: 'general', value: 'v', account_email: A,
+        }, tokens.staff);
+        assert.equal(ordinary.status, 200, 'an unrelated key remains writable');
+        const ordinaryPath = recordPath('store_settings', pbId(ordinary.data.id));
+        const patch = (path: string, token: string, body: Record<string, unknown>) =>
+            api(path, { method: 'PATCH', token, body });
+        const del = (path: string, token: string) => api(path, { method: 'DELETE', token });
+        try {
+            for (const key of [`store_settings_${A}`, 'store_settings_default', 'bank_account_no', 'upi_id',
+                'store_gstin', 'isGstRegistered', 'stateCode', 'store_name']) {
+                const body = { key, category: 'general', value: 'fixture', account_email: A };
+                assert.equal((await create('store_settings', body, tokens.staff)).status, 400, key);
+                assert.equal((await patch(ordinaryPath, tokens.staff, { key })).status, 404, key);
+                const row = await create('store_settings', body, tokens.owner);
+                assert.equal(row.status, 200, key);
+                const path = recordPath('store_settings', pbId(row.data.id));
+                try {
+                    assert.equal((await api(path, { token: tokens.staff })).status, 200, key);
+                    assert.equal((await patch(path, tokens.staff, { value: 'changed' })).status, 404, key);
+                    assert.equal((await patch(path, tokens.staff, { key: 'ordinary' })).status, 404, key);
+                    assert.equal((await del(path, tokens.staff)).status, 404, key);
+                    assert.equal((await patch(path, tokens.adminB, { value: 'changed' })).status, 404, key);
+                    assert.equal((await patch(path, tokens.admin, { value: 'changed' })).status, 200, key);
+                    assert.equal((await del(path, tokens.admin)).status, 204, key);
+                } finally {
+                    await del(path, superuser);
+                }
+            }
+            assert.equal((await patch(ordinaryPath, tokens.staff, { value: 'ok' })).status, 200);
+            assert.equal((await del(ordinaryPath, tokens.staff)).status, 204);
+        } finally {
+            await del(ordinaryPath, superuser);
+        }
+    });
+
     await test('a tenant session can record a consent event', async () => {
         const reply = await create('consent_events', await minimalRecord('consent_events', A), tokens.staff);
         if (ok(reply)) await remove('consent_events', pbId(reply.data.id));
