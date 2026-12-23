@@ -125,7 +125,7 @@ const DEFAULT_NOTIFICATION_PREFS: Record<string, boolean> = {
 export default function SettingsPage() {
     const router = useRouter();
     const { user } = useAuth();
-    const { isAdmin, hasPermission, loading: permissionsLoading } = usePermissions();
+    const { isAdmin, hasPermission, canMutateCatalog, loading: permissionsLoading } = usePermissions();
     const [activeSection, setActiveSection] = useState("store");
     const [isSaving, setIsSaving] = useState(false);
     const [isExportingSnapshot, setIsExportingSnapshot] = useState(false);
@@ -451,6 +451,7 @@ export default function SettingsPage() {
     };
 
     const handleAddCategory = async () => {
+        if (!canMutateCatalog("create")) return;
         const name = newCategory.name.trim();
         if (!name) {
             toast.error("Category name is required.");
@@ -475,6 +476,7 @@ export default function SettingsPage() {
     };
 
     const handleDeleteCategory = async (id: string) => {
+        if (!canMutateCatalog("delete")) return;
         if (!confirm("Delete this category?")) return;
         try {
             await deleteCategory(id);
@@ -1150,7 +1152,7 @@ export default function SettingsPage() {
                                                 Define custom categories for your products
                                             </p>
                                         </div>
-                                        <Button onClick={() => setShowCategoryDialog(true)}>
+                                        <Button disabled={!canMutateCatalog("create")} onClick={() => setShowCategoryDialog(true)}>
                                             <Plus className="w-4 h-4 mr-2" />
                                             Add Category
                                         </Button>
@@ -1165,7 +1167,7 @@ export default function SettingsPage() {
                                                     <Button
                                                         variant="outline"
                                                         className="mt-4"
-                                                        onClick={() => setShowCategoryDialog(true)}
+                                                        disabled={!canMutateCatalog("create")} onClick={() => setShowCategoryDialog(true)}
                                                     >
                                                         Add First Category
                                                     </Button>
@@ -1188,7 +1190,7 @@ export default function SettingsPage() {
                                                             variant="ghost"
                                                             size="icon"
                                                             className="text-destructive hover:text-destructive"
-                                                            onClick={() => cat.id && handleDeleteCategory(cat.id)}
+                                                            disabled={!canMutateCatalog("delete")} onClick={() => cat.id && handleDeleteCategory(cat.id)}
                                                         >
                                                             <Trash2 className="w-4 h-4" />
                                                         </Button>
@@ -1922,7 +1924,7 @@ export default function SettingsPage() {
                             <Button variant="outline" onClick={() => setShowCategoryDialog(false)}>
                                 Cancel
                             </Button>
-                            <Button onClick={handleAddCategory} disabled={!newCategory.name.trim() || isAddingCategory}>
+                            <Button onClick={handleAddCategory} disabled={!canMutateCatalog("create") || !newCategory.name.trim() || isAddingCategory}>
                                 Add Category
                             </Button>
                         </div>

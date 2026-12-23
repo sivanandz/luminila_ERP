@@ -21,6 +21,7 @@ interface UsePermissionsResult {
     canRead: (resource: Resource) => boolean;
     canUpdate: (resource: Resource) => boolean;
     canDelete: (resource: Resource) => boolean;
+    canMutateCatalog: (action: "create" | "update" | "delete") => boolean;
     refresh: () => Promise<void>;
 }
 
@@ -78,6 +79,11 @@ export function usePermissions(): UsePermissionsResult {
     const canUpdate = (resource: Resource) => hasPermission(resource, "update");
     const canDelete = (resource: Resource) => hasPermission(resource, "delete");
 
+    const identity = user as { email?: string; account_email?: string } | null;
+    const ownsCatalog = Boolean(identity?.email && (!identity.account_email || identity.account_email === identity.email));
+    const canMutateCatalog = (action: "create" | "update" | "delete") =>
+        isValid && (ownsCatalog || (!loading && hasPermission("inventory", action)));
+
     return {
         permissions,
         loading,
@@ -88,6 +94,7 @@ export function usePermissions(): UsePermissionsResult {
         canRead,
         canUpdate,
         canDelete,
+        canMutateCatalog,
         refresh: loadPermissions,
     };
 }
