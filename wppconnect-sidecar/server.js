@@ -1237,6 +1237,33 @@ app.post('/api/:session/send-image', async (req, res) => {
     }
 });
 
+// WPPConnect treats strings outside its data URI branch as URLs or local paths.
+const UPLOAD_MIME = /^[a-z0-9!#$&^_.+*-]+\/[a-z0-9!#$&^_.+*-]+(?:;[ \t]*[a-z0-9!#$&^_.+*-]+=(?:[a-z0-9!#$&^_.+*-]+|"[^"\r\n]*"))*(?![\s\S])/i;
+
+function uploadedMediaDataUri(value, mimetype, fallbackMime) {
+    if (typeof value !== 'string') return null;
+    let encoded = value.trim();
+    let uriMime = '';
+    if (/^data:/i.test(encoded)) {
+        const comma = encoded.indexOf(',');
+        if (comma < 0) return null;
+        const header = encoded.slice(5, comma);
+        if (!/;base64$/i.test(header)) return null;
+        uriMime = header.slice(0, -7);
+        if (uriMime && !UPLOAD_MIME.test(uriMime)) return null;
+        encoded = encoded.slice(comma + 1);
+    }
+    if (mimetype && (typeof mimetype !== 'string' || !UPLOAD_MIME.test(mimetype))) return null;
+
+    // Buffer's decoder accepts stray characters, so require a round trip to
+    // standard base64 (padding is optional on input).
+    const canonical = Buffer.from(encoded, 'base64').toString('base64');
+    if (!canonical || (encoded !== canonical && encoded !== canonical.replace(/=+$/, ''))) return null;
+
+    const contentType = (mimetype || uriMime || fallbackMime).split(';', 1)[0].toLowerCase();
+    return `data:${contentType};base64,${canonical}`;
+}
+
 // Send video
 app.post('/api/:session/send-video', async (req, res) => {
     const { session } = req.params;
@@ -1246,8 +1273,9 @@ app.post('/api/:session/send-video', async (req, res) => {
     if (!sessionData || !sessionData.client) {
         return res.status(404).json({ success: false, error: 'Session not connected' });
     }
-    if (!base64) {
-        return res.status(400).json({ success: false, error: 'base64 is required' });
+    const media = uploadedMediaDataUri(base64, mimetype, 'video/mp4');
+    if (!media) {
+        return res.status(400).json({ success: false, error: 'Valid base64 media is required' });
     }
 
     try {
@@ -1262,10 +1290,10 @@ app.post('/api/:session/send-video', async (req, res) => {
         };
         let result;
         try {
-            result = await sessionData.client.sendFile(to, base64, options);
+            result = await sessionData.client.sendFile(to, media, options);
         } catch (optionsErr) {
             // Older builds only expose the positional overload
-            result = await sessionData.client.sendFile(to, base64, options.filename, options.caption);
+            result = await sessionData.client.sendFile(to, media, options.filename, options.caption);
         }
         res.json({ success: true, result });
     } catch (error) {
@@ -1282,8 +1310,9 @@ app.post('/api/:session/send-file', async (req, res) => {
     if (!sessionData || !sessionData.client) {
         return res.status(404).json({ success: false, error: 'Session not connected' });
     }
-    if (!base64) {
-        return res.status(400).json({ success: false, error: 'base64 is required' });
+    const media = uploadedMediaDataUri(base64, mimetype, 'application/octet-stream');
+    if (!media) {
+        return res.status(400).json({ success: false, error: 'Valid base64 media is required' });
     }
 
     try {
@@ -1298,9 +1327,9 @@ app.post('/api/:session/send-file', async (req, res) => {
         };
         let result;
         try {
-            result = await sessionData.client.sendFile(to, base64, options);
+            result = await sessionData.client.sendFile(to, media, options);
         } catch (optionsErr) {
-            result = await sessionData.client.sendFile(to, base64, withExt, options.caption);
+            result = await sessionData.client.sendFile(to, media, withExt, options.caption);
         }
         res.json({ success: true, result });
     } catch (error) {
@@ -1317,8 +1346,9 @@ app.post('/api/:session/send-audio', async (req, res) => {
     if (!sessionData || !sessionData.client) {
         return res.status(404).json({ success: false, error: 'Session not connected' });
     }
-    if (!base64) {
-        return res.status(400).json({ success: false, error: 'base64 is required' });
+    const media = uploadedMediaDataUri(base64, mimetype, ptt ? 'audio/ogg' : 'audio/mpeg');
+    if (!media) {
+        return res.status(400).json({ success: false, error: 'Valid base64 media is required' });
     }
 
     try {
@@ -1327,7 +1357,7 @@ app.post('/api/:session/send-audio', async (req, res) => {
         try {
             // The options form carries isPtt/waveform, which is what turns a raw
             // audio payload into a voice-note bubble with a playable waveform.
-            result = await sessionData.client.sendFile(to, base64, {
+            result = await sessionData.client.sendFile(to, media, {
                 type: 'audio',
                 isPtt: !!ptt,
                 waveform: !!ptt,
@@ -1337,9 +1367,9 @@ app.post('/api/:session/send-audio', async (req, res) => {
         } catch (optionsErr) {
             // Fallback: legacy positional senders
             if (ptt && typeof sessionData.client.sendPttFromBase64 === 'function') {
-                result = await sessionData.client.sendPttFromBase64(to, base64, filename || 'voice.oga');
+                result = await sessionData.client.sendPttFromBase64(to, media, filename || 'voice.oga');
             } else {
-                result = await sessionData.client.sendFile(to, base64, filename || 'audio.mp3', '');
+                result = await sessionData.client.sendFile(to, media, filename || 'audio.mp3', '');
             }
         }
         res.json({ success: true, result });
