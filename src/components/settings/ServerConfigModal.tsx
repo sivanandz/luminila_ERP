@@ -105,8 +105,12 @@ export function ServerConfigModal({ isOpen, onClose }: ServerConfigModalProps) {
             setFormError("WhatsApp Sidecar URL must start with http:// or https://");
             return;
         }
+        const requestedUrl = serverUrl.trim().replace(/\/+$/, "");
+        if (setPocketBaseUrl(requestedUrl) !== requestedUrl) {
+            setFormError("This app cannot use the requested PocketBase server.");
+            return;
+        }
         setFormError(null);
-        setPocketBaseUrl(serverUrl.trim());
         if (waUrl.trim()) {
             setWhatsAppUrl(waUrl.trim());
         }

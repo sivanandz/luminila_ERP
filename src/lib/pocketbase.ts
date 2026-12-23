@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import PocketBase from 'pocketbase';
 import { isEncryptedSecret, readRegistrySecret } from './tenant-secrets';
 import { isAllowedPocketBaseUrl, resolvePocketBaseBaseUrl } from './pocketbase-url';
@@ -10,6 +11,36 @@ import {
 
 // Determine default URL
 const DEFAULT_URL = process.env.PB_URL || process.env.NEXT_PUBLIC_POCKETBASE_URL || 'http://127.0.0.1:8090';
+
+// The desktop shell owns PocketBase. Do not put any configured or discovered
+// URL on the desktop client before native startup has identified its child.
+const UNAVAILABLE_DESKTOP_URL = 'http://127.0.0.1:0';
+let desktopPocketBaseUrl = UNAVAILABLE_DESKTOP_URL;
+
+function usesDesktopPocketBase(): boolean {
+    return typeof window !== 'undefined'
+        && '__TAURI_INTERNALS__' in window
+        && !/android|iphone|ipad|ipod/i.test(window.navigator.userAgent);
+}
+
+async function resolveDesktopPocketBase(): Promise<string> {
+    if (isMultiAccountEnabled()) {
+        throw new Error('The desktop app requires a single account deployment.');
+    }
+    let port: number | null | undefined;
+    try {
+        const status = await invoke<{ managed: boolean; port: number | null }>('get_pocketbase_status');
+        if (status.managed) port = status.port;
+    } catch {
+        // Missing or denied IPC must not enable HTTP discovery.
+    }
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+        pb.baseUrl = desktopPocketBaseUrl = UNAVAILABLE_DESKTOP_URL;
+        throw new Error('The bundled database is unavailable. Restart the desktop app and try again.');
+    }
+    pb.baseUrl = desktopPocketBaseUrl = `http://127.0.0.1:${port}`;
+    return desktopPocketBaseUrl;
+}
 
 /** Last account that resolved a database; lets the URL override be scoped (A-21). */
 const TENANT_HINT_KEY = 'PB_TENANT_HINT';
@@ -32,6 +63,7 @@ function tenantScopedUrlKey(): string | null {
  * fall back to an unreachable localhost origin.
  */
 export function getPocketBaseUrl(): string {
+    if (usesDesktopPocketBase()) return desktopPocketBaseUrl;
     if (typeof window !== "undefined") {
         // A per-account override wins over the legacy shared key; the legacy
         // value is still read for installs upgraded before scoping (A-21).
@@ -247,7 +279,19 @@ export function canActOnTenant(ownerEmail?: string | null, client: PocketBase = 
 // (`@request.body.account_email:isset = false`), and PocketBase reports that
 // rule denial as a 404 — stamping PATCH bodies broke every update
 // (last_login, chat metadata, read receipts) while GETs kept working.
-pb.beforeSend = function (url, options) {
+pb.beforeSend = async function (url, options) {
+    if (usesDesktopPocketBase()) {
+        // Check child ownership again before requests carrying a password or an
+        // existing session, including requests made before AuthProvider mounts.
+        const previous = desktopPocketBaseUrl;
+        const endpoint = await resolveDesktopPocketBase();
+        const target = new URL(url);
+        if (target.origin !== previous && target.origin !== endpoint) {
+            throw new Error('Refusing to send a desktop database request to another origin.');
+        }
+        url = endpoint + target.pathname + target.search;
+        options.redirect = 'error';
+    }
     if (isSuperuserSession()) return { url, options };
     const accountEmail = accountScopeEmail();
     if (options.method === 'POST') {
@@ -354,6 +398,7 @@ export async function ensureServerAuth(preferredTenantEmail?: string): Promise<b
  * Persists to localStorage and notifies subscribers
  */
 export function setPocketBaseUrl(url: string): string {
+    if (usesDesktopPocketBase()) return desktopPocketBaseUrl;
     const sanitized = url.trim().replace(/\/+$/, "");
     // INF-5: a server-provided pbUrl must not repoint the client at an arbitrary
     // http origin. https is allowed anywhere; http only for the loopback/LAN/
@@ -528,6 +573,7 @@ function dropStaleTenantUrl(): void {
  * Resolve and wake up the dedicated PocketBase instance for an account during `/login` or session restore
  */
 export async function resolveTenantPocketBase(email?: string): Promise<string> {
+    if (usesDesktopPocketBase()) return resolveDesktopPocketBase();
     // Single mode has one database: drop a stale tenant URL and make no request.
     if (isSingleAccountMode()) {
         dropStaleTenantUrl();
@@ -608,6 +654,7 @@ async function autoDiscoverSingleAccountPocketBase(): Promise<string> {
  * is blocked or occupied by a foreign application, or wake up the tenant's isolated DB.
  */
 export async function autoDiscoverPocketBase(): Promise<string> {
+    if (usesDesktopPocketBase()) return resolveDesktopPocketBase();
     if (isSingleAccountMode()) {
         return autoDiscoverSingleAccountPocketBase();
     }

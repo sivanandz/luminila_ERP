@@ -5,13 +5,13 @@
   "identifier": "com.zennila.luminila",
   "build": {
     "frontendDist": "http://127.0.0.1:3210",
-    "devUrl": "http://localhost:3000",
-    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:3210",
     "beforeBuildCommand": "npm run build:desktop"
   },
   "app": {
     "windows": [
       {
+        "create": false,
         "title": "Luminila - Inventory Manager",
         "width": 1400,
         "height": 900,

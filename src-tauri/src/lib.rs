@@ -1,9 +1,9 @@
 #[cfg(desktop)]
 use std::process::{Child, Command, Stdio};
 #[cfg(desktop)]
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(desktop)]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 #[cfg(desktop)]
 use std::time::Duration;
 #[cfg(desktop)]
@@ -14,18 +14,9 @@ use tauri_plugin_shell::process::CommandChild;
 #[cfg(desktop)]
 static SIDECAR_RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// Ports the webview probes for PocketBase, in order. Must match
-/// `autoDiscoverPocketBase()` in src/lib/pocketbase.ts.
-#[cfg(desktop)]
-const PB_PORTS: [u16; 3] = [8090, 8091, 8092];
-
 /// Loopback port for the bundled Next server (server-backed release).
 #[cfg(desktop)]
 const NEXT_SERVER_PORT: u16 = 3210;
-
-/// Loopback port `tauri.conf.json`'s `devUrl` serves the frontend from.
-#[cfg(desktop)]
-const DEV_SERVER_PORT: u16 = 3000;
 
 /// Owns the Next server child process so the app can stop it on exit.
 #[cfg(desktop)]
@@ -36,6 +27,8 @@ struct NextServerProcess(Mutex<Option<Child>>);
 async fn check_next_server() -> bool {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(900))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(client) => client,
@@ -53,34 +46,39 @@ async fn check_next_server() -> bool {
 }
 
 #[cfg(desktop)]
-fn spawn_next_server(app: &tauri::AppHandle) -> Result<Child, String> {
+fn spawn_next_server(app: &tauri::AppHandle, pb_port: u16) -> Result<Child, String> {
     use tauri::path::BaseDirectory;
 
-    let bundled = app
-        .path()
-        .resolve("server/server.js", BaseDirectory::Resource)
-        .ok()
-        .filter(|path| path.exists());
-    let entry = bundled.unwrap_or_else(|| std::path::PathBuf::from(".next/standalone/server.js"));
-
-    if !entry.exists() {
-        return Err(format!(
-            "Next server entry not found (looked for bundled server/server.js and {})",
-            entry.display()
-        ));
+    let node = std::env::var("NEXT_NODE_BIN").unwrap_or_else(|_| "node".to_string());
+    let mut command = Command::new(node);
+    if cfg!(dev) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        command
+            .current_dir(&root)
+            .arg(root.join("node_modules/next/dist/bin/next"))
+            .args(["dev", "--webpack", "--hostname", "127.0.0.1"]);
+    } else {
+        let entry = app
+            .path()
+            .resolve("server/server.js", BaseDirectory::Resource)
+            .map_err(|e| format!("resolve Next server: {}", e))?;
+        command.arg(entry);
     }
 
-    // A packaged install ships Node beside the app; a developer machine uses the
-    // node on PATH. NEXT_NODE_BIN overrides both.
-    let node = std::env::var("NEXT_NODE_BIN").unwrap_or_else(|_| "node".to_string());
-
-    let mut command = Command::new(node);
     command
-        .arg(&entry)
         .env("PORT", NEXT_SERVER_PORT.to_string())
         .env("HOSTNAME", "127.0.0.1")
+        .env("NO_COLOR", "1")
+        .env_remove("FORCE_COLOR")
+        .env("PB_URL", format!("http://127.0.0.1:{pb_port}"))
+        .env("LUMINILA_DESKTOP_POCKETBASE_PORT", pb_port.to_string())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
     #[cfg(windows)]
@@ -96,17 +94,23 @@ fn spawn_next_server(app: &tauri::AppHandle) -> Result<Child, String> {
 }
 
 #[cfg(desktop)]
-async fn ensure_next_server(app: tauri::AppHandle) -> bool {
-    if check_next_server().await {
-        log::info!("Next server already listening on {}", NEXT_SERVER_PORT);
-        return true;
-    }
-
-    match spawn_next_server(&app) {
+async fn ensure_next_server(app: tauri::AppHandle, pb_port: u16) -> bool {
+    match spawn_next_server(&app, pb_port) {
         Ok(mut child) => {
+            // Next's startup code emits this from the listener's "listening" event.
+            let bound = watch_startup_output(
+                &mut child,
+                format!("- Local:         http://127.0.0.1:{NEXT_SERVER_PORT}"),
+            );
             for _ in 0..60 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if check_next_server().await {
+                if !child_is_running(&mut child) {
+                    break;
+                }
+                if bound.load(Ordering::Acquire)
+                    && check_next_server().await
+                    && child_is_running(&mut child)
+                {
                     if let Some(state) = app.try_state::<NextServerProcess>() {
                         if let Ok(mut slot) = state.0.lock() {
                             *slot = Some(child);
@@ -117,7 +121,7 @@ async fn ensure_next_server(app: tauri::AppHandle) -> bool {
                 }
             }
             log::error!("Next server did not become healthy on {}", NEXT_SERVER_PORT);
-            let _ = child.kill();
+            stop_next_child(&mut child);
             false
         }
         Err(e) => {
@@ -128,11 +132,36 @@ async fn ensure_next_server(app: tauri::AppHandle) -> bool {
 }
 
 #[cfg(desktop)]
+fn stop_next_child(child: &mut Child) {
+    // In development the Next CLI forks the process that owns the HTTP
+    // listener. Stop both so the next launch cannot inherit an old worker.
+    if cfg!(dev) && child_is_running(child) {
+        #[cfg(unix)]
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("taskkill.exe")
+                .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                .creation_flags(0x0800_0000)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(desktop)]
 fn stop_next_server(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<NextServerProcess>() {
         if let Ok(mut slot) = state.0.lock() {
             if let Some(mut child) = slot.take() {
-                let _ = child.kill();
+                stop_next_child(&mut child);
             }
         }
     }
@@ -142,8 +171,7 @@ fn stop_next_server(app: &tauri::AppHandle) {
 #[cfg(desktop)]
 #[derive(Default)]
 struct PocketBaseProcess {
-    child: Mutex<Option<Child>>,
-    port: AtomicU16,
+    child: Mutex<Option<(u16, Child)>>,
 }
 
 /// Per-launch bearer token for the WhatsApp sidecar.
@@ -244,8 +272,8 @@ fn sidecar_token() -> &'static str {
     SIDECAR_TOKEN.get_or_init(generate_sidecar_token).as_str()
 }
 
-/// Origins allowed to receive the sidecar token: the bundled Next server, the
-/// dev server it replaces, and the Tauri asset scheme. Any other URL means the
+/// Origins allowed to receive the sidecar token: the bundled Next server
+/// and the Tauri asset scheme. Any other URL means the
 /// webview left the app, and the token must not be injected there (SIDE-1).
 #[cfg(desktop)]
 fn is_trusted_frontend_origin(url: &tauri::Url) -> bool {
@@ -258,10 +286,7 @@ fn is_trusted_frontend_origin(url: &tauri::Url) -> bool {
     if !matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) {
         return false;
     }
-    matches!(
-        url.port_or_known_default(),
-        Some(port) if port == NEXT_SERVER_PORT || port == DEV_SERVER_PORT
-    )
+    matches!(url.port_or_known_default(), Some(NEXT_SERVER_PORT))
 }
 
 /// Owns the WPPConnect sidecar child so restart/health-monitor/path exits cannot
@@ -407,6 +432,8 @@ async fn health_monitor_loop(app: tauri::AppHandle) {
 async fn check_pocketbase_health(port: u16) -> bool {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(900))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(client) => client,
@@ -427,11 +454,25 @@ async fn check_pocketbase_health(port: u16) -> bool {
 fn spawn_pocketbase(app: &tauri::AppHandle, port: u16) -> Result<Child, String> {
     use tauri::path::BaseDirectory;
 
-    let exe_name = if cfg!(windows) { "pocketbase.exe" } else { "pocketbase" };
-    let exe = app
-        .path()
-        .resolve(format!("pocketbase/{}", exe_name), BaseDirectory::Resource)
-        .map_err(|e| format!("resolve PocketBase binary: {}", e))?;
+    let exe_name = if cfg!(windows) {
+        "pocketbase.exe"
+    } else {
+        "pocketbase"
+    };
+    let (exe, migrations) = if cfg!(dev) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pocketbase");
+        (root.join(exe_name), root.join("pb_migrations"))
+    } else {
+        let exe = app
+            .path()
+            .resolve(format!("pocketbase/{exe_name}"), BaseDirectory::Resource)
+            .map_err(|e| format!("resolve PocketBase binary: {}", e))?;
+        let migrations = app
+            .path()
+            .resolve("pocketbase/pb_migrations", BaseDirectory::Resource)
+            .map_err(|e| format!("resolve PocketBase migrations: {}", e))?;
+        (exe, migrations)
+    };
 
     if !exe.exists() {
         return Err(format!(
@@ -439,11 +480,6 @@ fn spawn_pocketbase(app: &tauri::AppHandle, port: u16) -> Result<Child, String> 
             exe.display()
         ));
     }
-
-    let migrations = app
-        .path()
-        .resolve("pocketbase/pb_migrations", BaseDirectory::Resource)
-        .map_err(|e| format!("resolve PocketBase migrations: {}", e))?;
 
     let data_dir = app
         .path()
@@ -458,8 +494,9 @@ fn spawn_pocketbase(app: &tauri::AppHandle, port: u16) -> Result<Child, String> 
         .arg(format!("--http=127.0.0.1:{}", port))
         .arg(format!("--dir={}", data_dir.display()))
         .arg(format!("--migrationsDir={}", migrations.display()))
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
     #[cfg(windows)]
@@ -474,89 +511,97 @@ fn spawn_pocketbase(app: &tauri::AppHandle, port: u16) -> Result<Child, String> 
         .map_err(|e| format!("spawn PocketBase: {}", e))
 }
 
-/// Reuse a healthy instance when one exists (the dev launcher starts one), and
-/// otherwise start PocketBase on the first port the frontend will probe.
 #[cfg(desktop)]
-async fn ensure_pocketbase(app: tauri::AppHandle) {
-    for port in PB_PORTS {
-        if check_pocketbase_health(port).await {
-            if let Some(state) = app.try_state::<PocketBaseProcess>() {
-                state.port.store(port, Ordering::SeqCst);
-            }
-            log::info!("PocketBase already healthy on port {}", port);
-            let _ = app.emit("pocketbase-status", "healthy");
-            return;
-        }
-    }
+fn watch_startup_output(child: &mut Child, banner: String) -> Arc<AtomicBool> {
+    use std::io::{BufRead, BufReader};
 
-    for port in PB_PORTS {
-        match spawn_pocketbase(&app, port) {
-            Ok(mut child) => {
-                let mut healthy = false;
-                for _ in 0..40 {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    if check_pocketbase_health(port).await {
-                        healthy = true;
-                        break;
-                    }
+    let bound = Arc::new(AtomicBool::new(false));
+    if let Some(stdout) = child.stdout.take() {
+        let bound = bound.clone();
+        std::thread::spawn(move || {
+            // Keep draining stdout after startup so the child cannot block on logging.
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.trim_end().ends_with(&banner) {
+                    bound.store(true, Ordering::Release);
                 }
-
-                if healthy {
-                    if let Some(state) = app.try_state::<PocketBaseProcess>() {
-                        state.port.store(port, Ordering::SeqCst);
-                        if let Ok(mut slot) = state.child.lock() {
-                            *slot = Some(child);
-                        }
-                    }
-                    log::info!("PocketBase started on port {}", port);
-                    let _ = app.emit("pocketbase-status", "started");
-                    return;
-                }
-
-                log::warn!("PocketBase on port {} did not become healthy", port);
-                let _ = child.kill();
             }
-            Err(e) => log::warn!("PocketBase could not start on port {}: {}", port, e),
-        }
+        });
     }
-
-    log::error!("No usable PocketBase port; the app will run without a database");
-    let _ = app.emit("pocketbase-status", "error");
+    bound
 }
 
 #[cfg(desktop)]
-async fn pocketbase_monitor_loop(app: tauri::AppHandle) {
-    let mut failures = 0;
+fn child_is_running(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(None))
+}
 
+#[cfg(desktop)]
+fn published_pocketbase_port(app: &tauri::AppHandle) -> Option<u16> {
+    let state = app.try_state::<PocketBaseProcess>()?;
+    let mut slot = state.child.lock().ok()?;
+    let (port, child) = slot.as_mut()?;
+    child_is_running(child).then_some(*port)
+}
+
+#[cfg(desktop)]
+async fn start_pocketbase(app: &tauri::AppHandle, port: u16) -> Option<u16> {
+    let state = app.try_state::<PocketBaseProcess>()?;
+    let mut child = match spawn_pocketbase(app, port) {
+        Ok(child) => child,
+        Err(error) => {
+            log::error!("{}", error);
+            return None;
+        }
+    };
+    // PocketBase 0.25 prints this banner to its own stdout only after net.Listen
+    // succeeds. A health response can establish readiness only after that signal.
+    let bound = watch_startup_output(
+        &mut child,
+        format!(" Server started at http://127.0.0.1:{port}"),
+    );
+
+    for _ in 0..60 {
+        if !child_is_running(&mut child) {
+            break;
+        }
+        if bound.load(Ordering::Acquire)
+            && check_pocketbase_health(port).await
+            && child_is_running(&mut child)
+        {
+            if let Ok(mut slot) = state.child.lock() {
+                *slot = Some((port, child));
+                let _ = app.emit("pocketbase-status", "started");
+                return Some(port);
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    log::error!("The bundled PocketBase could not start on port {}", port);
+    let _ = app.emit("pocketbase-status", "error");
+    None
+}
+
+#[cfg(desktop)]
+async fn pocketbase_monitor_loop(app: tauri::AppHandle, port: u16) {
+    let mut failures = 0;
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
-
-        let port = match app.try_state::<PocketBaseProcess>() {
-            Some(state) => state.port.load(Ordering::SeqCst),
-            None => continue,
-        };
-        if port == 0 {
-            continue;
-        }
-
-        if check_pocketbase_health(port).await {
+        if published_pocketbase_port(&app).is_some() && check_pocketbase_health(port).await {
             failures = 0;
             continue;
         }
-
         failures += 1;
-        log::warn!("PocketBase health check failed on port {} ({} consecutive)", port, failures);
-
         if failures >= 3 {
-            if let Some(state) = app.try_state::<PocketBaseProcess>() {
-                if let Ok(mut slot) = state.child.lock() {
-                    if let Some(mut child) = slot.take() {
-                        let _ = child.kill();
-                    }
-                }
-                state.port.store(0, Ordering::SeqCst);
+            stop_pocketbase(&app);
+            // The Next server has this port in its environment. Never move the
+            // browser to a different endpoint behind the server's back.
+            if start_pocketbase(&app, port).await.is_none() {
+                app.exit(1);
+                return;
             }
-            ensure_pocketbase(app.clone()).await;
             failures = 0;
         }
     }
@@ -566,11 +611,11 @@ async fn pocketbase_monitor_loop(app: tauri::AppHandle) {
 fn stop_pocketbase(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<PocketBaseProcess>() {
         if let Ok(mut slot) = state.child.lock() {
-            if let Some(mut child) = slot.take() {
+            if let Some((_, mut child)) = slot.take() {
                 let _ = child.kill();
+                let _ = child.wait();
             }
         }
-        state.port.store(0, Ordering::SeqCst);
     }
 }
 
@@ -618,24 +663,22 @@ async fn restart_sidecar(_app: tauri::AppHandle) -> Result<String, String> {
     }
 }
 
-/// Tauri command to report which PocketBase port the app is using, if any.
+/// Return the endpoint only while the owned process is alive.
 #[tauri::command]
-async fn get_pocketbase_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+async fn get_pocketbase_status(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
     #[cfg(mobile)]
     return Ok(serde_json::json!({ "managed": false, "is_mobile": true }));
 
     #[cfg(desktop)]
     {
-        let port = app
-            .try_state::<PocketBaseProcess>()
-            .map(|state| state.port.load(Ordering::SeqCst))
-            .unwrap_or(0);
-
-        Ok(serde_json::json!({
-            "managed": true,
-            "port": port,
-            "healthy": if port == 0 { false } else { check_pocketbase_health(port).await }
-        }))
+        let url = webview.url().map_err(|error| error.to_string())?;
+        if webview.label() != "main" || !is_trusted_frontend_origin(&url) {
+            return Err("PocketBase endpoint is only available to the app frontend".into());
+        }
+        Ok(serde_json::json!({ "managed": true, "port": published_pocketbase_port(&app) }))
     }
 }
 
@@ -697,34 +740,44 @@ pub fn run() {
                     health_monitor_loop(app_handle).await;
                 });
 
-                // Start PocketBase (or reuse the dev instance), then supervise it
-                let pb_handle = app.handle().clone();
+                // Let the OS choose an unused loopback port, then require the
+                // spawned child to confirm it won the bind before publishing it.
+                let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    ensure_pocketbase(pb_handle).await;
-                });
-
-                let pb_monitor_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    pocketbase_monitor_loop(pb_monitor_handle).await;
-                });
-
-                // Server-backed release: start the bundled Next server, then
-                // point the webview at it once it answers. In dev the window is
-                // already on the Next dev server, so this is a no-op.
-                let next_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let ready = ensure_next_server(next_handle.clone()).await;
-                    if ready {
-                        if let Some(window) = next_handle.get_webview_window("main") {
-                            let script = format!(
-                                "if (location.port !== '{}') {{ location.replace('http://127.0.0.1:{}/'); }}",
-                                NEXT_SERVER_PORT, NEXT_SERVER_PORT
-                            );
-                            let _ = window.eval(&script);
+                    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+                        .and_then(|socket| socket.local_addr())
+                        .map(|address| address.port());
+                    let port = match port {
+                        Ok(port) => port,
+                        Err(error) => {
+                            log::error!("Could not allocate a PocketBase port: {}", error);
+                            handle.exit(1);
+                            return;
                         }
+                    };
+                    let Some(port) = start_pocketbase(&handle, port).await else {
+                        handle.exit(1);
+                        return;
+                    };
+                    if !ensure_next_server(handle.clone(), port).await {
+                        handle.exit(1);
+                        return;
                     }
+                    let config = &handle.config().app.windows[0];
+                    if let Err(error) = tauri::WebviewWindowBuilder::from_config(&handle, config)
+                        .and_then(|window| window.build())
+                    {
+                        log::error!("Could not open the desktop window: {}", error);
+                        handle.exit(1);
+                        return;
+                    }
+                    pocketbase_monitor_loop(handle, port).await;
                 });
             }
+
+            #[cfg(mobile)]
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &app.config().app.windows[0])?
+                .build()?;
 
             Ok(())
         })
