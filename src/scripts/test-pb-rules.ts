@@ -1,5 +1,5 @@
 /**
- * PocketBase rule probe for migration 1795400000 (audit SYS-2).
+ * PocketBase rule probe for the audit and inventory authorization migrations.
  *
  * It creates users, roles and records, so it must ONLY ever run against a
  * THROWAWAY PocketBase on this machine: a PB_RULES_URL that is not loopback is
@@ -69,12 +69,27 @@ const PERSONAS: Record<string, { email: string; tenant: string; role?: string }>
     manager: { email: 'a.manager@tenant.test', tenant: A, role: 'Manager' },
     staff: { email: 'a.staff@tenant.test', tenant: A, role: 'Staff' },
     custom: { email: 'a.custom@tenant.test', tenant: A, role: 'Custom Clerk' },
+    customUpdate: { email: 'a.custom-update@tenant.test', tenant: A, role: 'Stock Adjuster' },
     viewer: { email: 'a.viewer@tenant.test', tenant: A, role: 'Viewer' },
     norole: { email: 'a.norole@tenant.test', tenant: A },
     adminB: { email: 'b.admin@tenant.test', tenant: B, role: 'Admin' },
 };
 
-const SYSTEM_ROLES = ['Admin', 'Manager', 'Staff', 'Viewer'];
+const INVENTORY_ROLE_PERMISSIONS: Record<string, string[]> = {
+    Admin: ['create', 'read', 'update', 'delete'],
+    Manager: ['create', 'read', 'update'],
+    Staff: ['read', 'update'],
+    Viewer: ['read'],
+    'Custom Clerk': ['read'],
+    'Stock Adjuster': ['update'],
+};
+const VARIANT_WRITES: Record<string, string[]> = {
+    owner: ['create', 'update', 'delete'],
+    admin: ['create', 'update', 'delete'],
+    manager: ['create', 'update'],
+    staff: ['update'],
+    customUpdate: ['update'],
+};
 /** Collections whose write rules deny role-less and Viewer-only users. */
 const WRITER_COLLECTIONS = [
     'sales', 'sale_items', 'invoices', 'invoice_items', 'invoice_payments', 'discounts',
@@ -123,12 +138,15 @@ async function main(): Promise<void> {
     const ensureUser = async (email: string, tenant: string): Promise<string> =>
         (await findOne('users', `email="${email}"`)) ?? pbId((await create('users', { email, account_email: tenant, name: email, is_active: true, emailVisibility: true, ...NEW_USER })).data.id);
     /** `owner` is the tenant of a custom role, or '' for a system role. */
-    const ensureRole = async (name: string, owner: string, permissions = {}): Promise<string> =>
-        (await findOne('roles', `name="${name}"`)) ?? pbId((await create('roles', { name, is_system: !owner, account_email: owner, permissions })).data.id);
+    const ensureRole = async (name: string, owner: string): Promise<string> =>
+        (await findOne('roles', `name="${name}"`)) ?? pbId((await create('roles', {
+            name, is_system: !owner, account_email: owner,
+            permissions: { inventory: INVENTORY_ROLE_PERMISSIONS[name], ...(name === 'Manager' ? { users: ['read'] } : {}) },
+        })).data.id);
 
     const roleId: Record<string, string> = {};
-    for (const name of [...SYSTEM_ROLES, 'Custom Clerk']) {
-        roleId[name] = await ensureRole(name, name === 'Custom Clerk' ? A : '', name === 'Manager' ? { users: ['read'] } : {});
+    for (const name of [...Object.keys(INVENTORY_ROLE_PERMISSIONS), 'Custom Clerk']) {
+        roleId[name] = await ensureRole(name, ['Custom Clerk', 'Stock Adjuster'].includes(name) ? A : '');
     }
 
     const tokens: Record<string, string> = {};
@@ -136,7 +154,14 @@ async function main(): Promise<void> {
     for (const [persona, info] of Object.entries(PERSONAS)) {
         const userId = await ensureUser(info.email, info.tenant);
         userIds[persona] = userId;
-        if (info.role) await create('user_roles', { user: userId, role: roleId[info.role], account_email: info.tenant });
+        const roles = info.role ? [info.role] : [];
+        if (persona === 'customUpdate') roles.push('Viewer');
+        for (const role of roles) {
+            const assignedRole = roleId[role];
+            if (await findOne('user_roles', `user="${userId}" && role="${assignedRole}" && account_email="${info.tenant}"`)) continue;
+            const assignment = await create('user_roles', { user: userId, role: assignedRole, account_email: info.tenant });
+            assert.ok(ok(assignment), `${persona} could not be assigned ${role} (${assignment.status})`);
+        }
         tokens[persona] = String((await api(`/api/collections/users/impersonate/${userId}`, {
             method: 'POST', token: superuser, body: { duration: 3600 },
         })).data.token ?? '');
@@ -246,10 +271,13 @@ async function main(): Promise<void> {
     }
 
     for (const collection of WRITER_COLLECTIONS) {
-        const name = `${collection}: only owner / Admin / Manager / Staff / custom roles may write`;
+        const variants = collection === 'product_variants';
+        const name = variants
+            ? 'product_variants: tenant inventory action permissions govern each write'
+            : `${collection}: only owner / Admin / Manager / Staff / custom roles may write`;
         const run = async () => {
             matrix[collection] = {};
-            for (const persona of [...WRITERS, ...NON_WRITERS]) {
+            for (const persona of [...WRITERS, ...NON_WRITERS, ...(variants ? ['customUpdate'] : [])]) {
                 const token = tokens[persona];
                 const created = await create(collection, await minimalRecord(collection, A), token);
                 // Owned rows the persona tries to update and delete.
@@ -269,7 +297,7 @@ async function main(): Promise<void> {
                     // Invoices were already deletable only by the owner or an Admin.
                     const mayDelete = collection === 'invoices' ? ['owner', 'admin'].includes(persona) : expected;
                     for (const [verb, reply, allowed] of [['create', created, expected], ['update', updated, expected], ['delete', deleted, mayDelete]] as const) {
-                        assert.equal(ok(reply), allowed, `${persona} ${verb} returned ${reply.status} ${JSON.stringify(reply.data).slice(0, 160)}`);
+                        assert.equal(ok(reply), variants ? (VARIANT_WRITES[persona] ?? []).includes(verb) : allowed, `${persona} ${verb} returned ${reply.status} ${JSON.stringify(reply.data).slice(0, 160)}`);
                     }
                 }
             }
@@ -354,6 +382,19 @@ async function main(): Promise<void> {
             await remove('roles', catalogRole);
             await remove('roles', foreignRole);
         }
+    await test('deleting a product requires inventory delete because it removes variants', async () => {
+        const product = pbId((await create('products', await minimalRecord('products', A))).data.id);
+        const variant = pbId((await create('product_variants', {
+            ...await minimalRecord('product_variants', A), product,
+        })).data.id);
+        for (const persona of ['staff', 'manager', 'custom', 'adminB']) {
+            const denied = await api(recordPath('products', product), { method: 'DELETE', token: tokens[persona] });
+            assert.equal(denied.status, 404, `${persona} product delete returned ${denied.status}`);
+            assert.equal((await api(recordPath('product_variants', variant), su)).status, 200);
+        }
+        const allowed = await api(recordPath('products', product), { method: 'DELETE', token: tokens.admin });
+        assert.equal(allowed.status, 204);
+        assert.equal((await api(recordPath('product_variants', variant), su)).status, 404);
     });
 
     // activity_logs are claim markers that staff delete, so only update/delete are restricted.
