@@ -26,6 +26,7 @@ import { resolveBarcodeProduct, searchProductsForDocuments } from "@/lib/product
 import { resolveVariantForProduct } from "@/lib/channel-orders";
 import { calculateWholesalePrice } from "@/lib/imitation-jewelry-engine";
 import { pb } from "@/lib/pocketbase";
+import { usePermissions } from "@/hooks/usePermissions";
 
 // Product search dropdown result: Product/ProductVariant records narrowed
 // to the fields this page reads.
@@ -47,6 +48,8 @@ interface ProductSearchResult {
 
 export default function CreateOrderPage() {
     const router = useRouter();
+    const { canCreate, loading: permissionsLoading } = usePermissions();
+    const canCreateOrder = !permissionsLoading && canCreate("sales");
     const [loading, setLoading] = useState(false);
 
     // Order Header State
@@ -266,6 +269,7 @@ export default function CreateOrderPage() {
     };
 
     const handleSave = async () => {
+        if (!canCreateOrder) return;
         if (!selectedCustomer) {
             toast.error("Please select a customer");
             return;
@@ -323,7 +327,8 @@ export default function CreateOrderPage() {
                         </Button>
                         <Button
                             onClick={handleSave}
-                            disabled={loading}
+                            disabled={loading || !canCreateOrder}
+                            title={!permissionsLoading && !canCreateOrder ? "Sales create permission required" : undefined}
                         >
                             {loading ? (
                                 <span className="animate-pulse">Saving...</span>
