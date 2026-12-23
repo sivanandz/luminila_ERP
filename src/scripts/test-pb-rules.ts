@@ -298,6 +298,36 @@ async function main(): Promise<void> {
         assert.equal(ok(rekeyed), false, `a Viewer re-keyed its row to gateway_secrets (${rekeyed.status})`);
     });
 
+    await test('store_settings: storefront content is readable but only writable by a superuser', async () => {
+        const collection = 'store_settings';
+        const key = 'storefront_content';
+        const content = { key, value: { hero: {} }, category: 'ordinary', account_email: A };
+        const patch = (id: string, token: string, body: Record<string, unknown>) =>
+            api(recordPath(collection, id), { method: 'PATCH', token, body });
+        const cms = pbId((await create(collection, content)).data.id);
+        try {
+            for (const persona of ['staff', 'admin']) {
+                const token = tokens[persona];
+                const ordinary = pbId((await create(collection, { ...content, key: `ordinary_${runTag}_${persona}` }, token)).data.id);
+                try {
+                    assert.equal((await api(recordPath(collection, cms), { token })).status, 200);
+                    assert.equal((await create(collection, content, token)).status, 400);
+                    assert.equal((await patch(cms, token, { value: {} })).status, 404);
+                    assert.equal((await patch(cms, token, { key: 'ordinary' })).status, 404);
+                    assert.equal((await patch(ordinary, token, { key })).status, 404);
+                    assert.equal((await api(recordPath(collection, cms), { method: 'DELETE', token })).status, 404);
+                    assert.equal(ok(await patch(ordinary, token, { value: {} })), true);
+                    assert.equal((await api(recordPath(collection, ordinary), { method: 'DELETE', token })).status, 204);
+                } finally {
+                    await remove(collection, ordinary);
+                }
+            }
+            assert.equal(ok(await patch(cms, superuser, { value: { hero: { title: 'Published' } } })), true);
+        } finally {
+            assert.equal((await remove(collection, cms)).status, 204);
+        }
+    });
+
     await test('a tenant session can record a consent event', async () => {
         const reply = await create('consent_events', await minimalRecord('consent_events', A), tokens.staff);
         if (ok(reply)) await remove('consent_events', pbId(reply.data.id));
